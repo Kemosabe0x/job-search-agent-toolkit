@@ -1,0 +1,30 @@
+{
+  "builtin": "schedule",
+  "restart_policy": "always",
+  "display_name": "Daily Sniper Lane Kit Builder",
+  "description": "Every day at 8:35 AM (America/New_York), reads _daily_sniper_queue.json, verifies live ATS postings, finds hiring-manager contacts, and builds up to 5 tailored dossiers + 1-page single-column resumes.",
+  "args": [
+    "CRON_TZ=America/New_York 35 8 * * *",
+    "agentapi",
+    "new-conversation",
+    "--model=gemini-4-neon-medium",
+    "--",
+    "Objective: Read 02_Company_Research/_daily_sniper_queue.json (falling back to Pipeline!A1:Q500 scoring only if missing/stale). For up to 5 Sniper Lane picks without existing kits: verify live ATS URL, run max 4 web searches for company context + named hiring manager, write grounded <Role>_Dossier.md and compact resume_override.json, run scripts/build_resume.py to generate voice-audited 0-table DOCX + 1-page pypdf-verified PDF, and output a Morning Sniper Kit Readiness table. Research and draft ONLY."
+  ],
+  "agent_permissions": {
+    "workspace_uris": [
+      "file:///absolute/path/to/your/job-search-workspace"
+    ],
+    "access_grants": [
+      "command(gsheets readonly read)",
+      "command(curl)",
+      "command(python3)",
+      "read_url(api.ashbyhq.com)",
+      "read_url(jobs.ashbyhq.com)",
+      "read_url(boards-api.greenhouse.io)",
+      "read_url(job-boards.greenhouse.io)",
+      "read_url(api.lever.co)",
+      "read_url(jobs.lever.co)"
+    ]
+  }
+}

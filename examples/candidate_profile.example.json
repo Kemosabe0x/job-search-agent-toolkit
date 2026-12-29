@@ -1,0 +1,101 @@
+{
+  "name": "Alex Rivera",
+  "headline": "Account Executive | SMB & Commercial SaaS, AI & Fintech",
+  "document_title": "Alex Rivera | Account Executive - SMB & Commercial SaaS, AI & Fintech",
+  "contact_items": [
+    {
+      "label": "New York, NY 10001",
+      "url": null
+    },
+    {
+      "label": "(555) 010-0199",
+      "url": null
+    },
+    {
+      "label": "alex@example.com",
+      "url": "mailto:alex@example.com"
+    },
+    {
+      "label": "github.com/example-user",
+      "url": "https://github.com/example-user"
+    }
+  ],
+  "summary": "Quota-carrying full-cycle closer with 4+ years and $12M+ closed across 300+ SMB and commercial accounts, maintaining 118% average quota attainment. Runs high-velocity inbound and outbound pipelines (200+ weekly calls, 80+ dials/day) with structured discovery, pricing negotiation, and forecasting in Salesforce and HubSpot. Builds Python, SQL, and LLM/MCP workflow automations for faster account research and technical buyer credibility.",
+  "experience_heading": "Professional Experience",
+  "experience": [
+    {
+      "id": "current_role",
+      "title": "Commercial Account Executive",
+      "company": "Northstar Pay | New York, NY",
+      "dates": "Jan 2025 - Present",
+      "bullets": [
+        "Closed $4.2M ARR across 95+ full-cycle SMB and commercial accounts, running structured discovery, ROI walkthroughs, and multi-stakeholder pricing negotiations.",
+        "Manage an active inbound and outbound pipeline in Salesforce and Gong, sustaining 200+ weekly calls, 6+ new logos per month, and accurate quarterly forecasting.",
+        "Built lightweight Python and LLM call-prep scripts that cut pre-call account research time in half across the commercial sales pod."
+      ]
+    },
+    {
+      "id": "prior_role",
+      "title": "SMB Account Executive",
+      "company": "MetricFlow Software | New York, NY",
+      "dates": "Jun 2022 - Dec 2024",
+      "bullets": [
+        "Generated $7.8M+ across 210+ closed deals (114% to 126% quarterly attainment), holding an 18% opportunity-to-close rate against a 13% team benchmark.",
+        "Operated high-volume outbound cadences in HubSpot and Dialpad (80+ dials/day), qualifying inbound leads quickly and resolving pricing objections on short-cycle calls.",
+        "Partnered with solutions engineering on a 4-week CRM API integration pilot that shortened technical security reviews for mid-market prospects."
+      ]
+    }
+  ],
+  "earlier_roles": [
+    {
+      "id": "earlier_ops",
+      "role": "Sales Development Lead",
+      "company": "Beacon Analytics",
+      "meta": "New York, NY · Mar 2021 - May 2022",
+      "summary": "Coached 6 outbound reps on cold-call discovery scripts and maintained 120%+ qualified meeting quota."
+    }
+  ],
+  "projects": {
+    "heading": "AI & Sales Automation Projects",
+    "items": [
+      {
+        "id": "agent_workflow",
+        "title": "Multi-Agent Research & CRM Workflows",
+        "tech": "Python, TypeScript, LangChain, MCP",
+        "description": "Built stateful AI agent workflows that automate account research, job-board verification, and structured outreach drafting."
+      },
+      {
+        "id": "pipeline_analytics",
+        "title": "Pipeline Scoring & Analytics CLI",
+        "tech": "Python, SQL, GCP",
+        "description": "Engineered a deterministic 0-100 ROI scoring CLI and single-column ATS resume renderer for daily sales sprints",
+        "link_text": "github.com/example-user",
+        "link_url": "https://github.com/example-user"
+      }
+    ]
+  },
+  "skills_heading": "Skills",
+  "skills": [
+    {
+      "id": "sales_revenue",
+      "label": "Sales & Revenue",
+      "values": "Full-Cycle Sales, Inside Sales, Outbound Prospecting, Cold Calling, Lead Qualification, Consultative Discovery, Solution Presentations, Pricing & Negotiation, Objection Handling, Pipeline Forecasting, Quota Attainment, Account Management."
+    },
+    {
+      "id": "crm_technical",
+      "label": "CRM & Technical",
+      "values": "Salesforce, HubSpot, Gong, Dialpad, Excel, Python, TypeScript, SQL, LangChain, MCP, REST APIs, GCP, Git."
+    }
+  ],
+  "certifications_heading": "Certifications",
+  "certifications": [
+    "Cloud Foundations Certificate (2025)",
+    "LLM Application Development Course (2025)"
+  ],
+  "education_heading": "Education",
+  "education": {
+    "school": "State University of New York",
+    "program": "B.A., Economics",
+    "meta": "2017 - 2021"
+  }
+}

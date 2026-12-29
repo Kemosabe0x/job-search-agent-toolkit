@@ -1,0 +1,22 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Personal data / local runtime artifacts
+.env
+*.xlsx
+*.tsv
+!examples/pipeline_sample.tsv
+*.pdf
+*.docx
+*_Dossier.md
+_daily_sniper_queue.json
+02_Company_Research/
+01_Resumes/
+03_Offers_Comp_Models/
+profiles/voice_profile.md

@@ -1,0 +1,32 @@
+{
+  "builtin": "schedule",
+  "restart_policy": "always",
+  "display_name": "Daily Job Discovery Sweep",
+  "description": "Every day at 8:15 AM (America/New_York), syncs email statuses, sweeps live ATS job boards, scores the full pipeline via score_pipeline.py, and writes _daily_sniper_queue.json for the 8:35 AM Kit Builder.",
+  "args": [
+    "CRON_TZ=America/New_York 15 8 * * *",
+    "--reuse-conversation",
+    "agentapi",
+    "new-conversation",
+    "--model=gemini-4-neon-medium",
+    "--",
+    "Objective: Sync application email statuses from <YOUR_EMAIL>, sweep qualifying W-2 sales roles via live ATS public APIs (Ashby, Greenhouse, Lever), append non-duplicate leads to Google Sheet <GOOGLE_SHEET_ID>, run scripts/score_pipeline.py --tsv /tmp/pipeline_sprint.tsv --write-handoff, and deliver the full ROI-ranked Sprint Board."
+  ],
+  "agent_permissions": {
+    "workspace_uris": [
+      "file:///absolute/path/to/your/job-search-workspace"
+    ],
+    "access_grants": [
+      "command(gsheets readonly read)",
+      "command(gsheets readonly export)",
+      "command(gsheets mutate batch)",
+      "command(gmail readonly search)",
+      "command(gmail readonly read)",
+      "command(curl)",
+      "command(python3)",
+      "read_url(api.ashbyhq.com)",
+      "read_url(boards-api.greenhouse.io)",
+      "read_url(api.lever.co)"
+    ]
+  }
+}
