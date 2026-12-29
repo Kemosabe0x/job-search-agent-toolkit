@@ -32,6 +32,9 @@ flowchart LR
 - **Reusable Agent Skills (`skills/`):**
   - `job-application-kit/SKILL.md`: Live ATS verification, max-4-search hiring-manager discovery, grounded dossier creation, tailored resume generation, and final voice audit.
   - `pipeline-sprint/SKILL.md`: Full-pipeline reconciliation, ROI scoring, and untruncated sprint board generation.
+  - `interview-prep/SKILL.md`: Stage-specific interview prep (`Recruiter Screen`, `Hiring Manager`, `Mock Discovery / Demo`, `Final`) with hydration-safe dossier loading and `scripts/check_voice.py` verification.
+  - `outreach-followup/SKILL.md`: Draft-only cold hiring-manager outreach, post-interview thank-you notes, and targeted follow-up bumps gated by `scripts/audit_outreach.py`.
+  - `offer-comp-model/SKILL.md`: Apples-to-apples Year-1 cash, commute cost/time, equity realism, and red-flag modeling via `scripts/compare_offers.py` with voice-audited counter-offer scripts.
 - **Chained Cron Automation Examples (`automations/`):**
   - Sanitized sidecar configs demonstrating the 8:15 AM -> 8:35 AM handoff pattern with scoped, non-wildcard `agent_permissions`.
 
@@ -58,6 +61,17 @@ python3 scripts/build_resume.py \
 
 Pass `--layout two-column` if you prefer the legacy side-by-side layout, or `--allow-voice-warnings` to bypass strict voice-audit failures during drafting.
 
+### 3. Compare offers & run the voice-audit gate
+```bash
+python3 scripts/compare_offers.py \
+  --input examples/offers_sample.json \
+  --out-md /tmp/offer_comparison.md \
+  --home-base "Metro Area"
+
+python3 scripts/audit_outreach.py /tmp/offer_comparison.md
+python3 scripts/check_voice.py /tmp/offer_comparison.md
+```
+
 ## Repository Structure
 
 ```text
@@ -66,11 +80,20 @@ job-search-agent-toolkit/
 ├── LICENSE
 ├── .gitignore
 ├── scripts/
+│   ├── audit_outreach.py            # Voice-ban & word/char limit gate for outreach drafts
 │   ├── build_resume.py              # Single-column ATS DOCX/PDF builder + voice audit
+│   ├── check_voice.py               # Voice-ban checker for interview prep docs
+│   ├── compare_offers.py            # Year-1 cash, commute, equity & risk calculator
 │   └── score_pipeline.py            # 0-100 ROI pipeline scorer + handoff generator
 ├── skills/
+│   ├── interview-prep/
+│   │   └── SKILL.md                 # Stage-specific grounded interview prep runbook
 │   ├── job-application-kit/
 │   │   └── SKILL.md                 # End-to-end dossier & tailored kit runbook
+│   ├── offer-comp-model/
+│   │   └── SKILL.md                 # Offer comparison & negotiation script runbook
+│   ├── outreach-followup/
+│   │   └── SKILL.md                 # Draft-only cold outreach, thank-you & bump runbook
 │   └── pipeline-sprint/
 │       └── SKILL.md                 # Full-pipeline sprint & ROI ranking runbook
 ├── automations/
@@ -78,6 +101,7 @@ job-search-agent-toolkit/
 │   └── daily-sniper-kit-builder.sidecar.example.json
 └── examples/
     ├── candidate_profile.example.json
+    ├── offers_sample.json
     ├── resume_override.example.json
     ├── voice_profile.example.md
     └── pipeline_sample.tsv

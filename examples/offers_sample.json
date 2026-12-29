@@ -1,0 +1,54 @@
+[
+  {
+    "company": "RemoteCo",
+    "role": "SMB/Commercial AE",
+    "base": 100000,
+    "ote": 160000,
+    "ramp_months": 3,
+    "draw_type": "non-recoverable",
+    "draw_pct": 1.0,
+    "signing_bonus": 0,
+    "accelerator_rate": 1.5,
+    "commission_capped": false,
+    "clawback_days": 90,
+    "work_mode": "Remote",
+    "office_days_per_week": 0,
+    "commute_mode": "none",
+    "equity": {
+      "type": "ISOs",
+      "nominal_total": 40000,
+      "vest_years": 4,
+      "cliff_months": 12,
+      "strike_tax_notes": "4-yr vest, 1-yr cliff; verify 409A strike and 90-day post-term window."
+    },
+    "benefits_notes": "3% 401(k) match, WFH stipend, medical/dental",
+    "avg_rep_attainment_pct": 88,
+    "inbound_pct": 45
+  },
+  {
+    "company": "HybridCo",
+    "role": "Commercial AE",
+    "base": 110000,
+    "ote": 190000,
+    "ramp_months": 3,
+    "draw_type": "recoverable",
+    "draw_pct": 1.0,
+    "signing_bonus": 0,
+    "accelerator_rate": 1.5,
+    "commission_capped": false,
+    "clawback_days": 90,
+    "work_mode": "Hybrid",
+    "office_days_per_week": 3,
+    "commute_mode": "bus",
+    "equity": {
+      "type": "ISOs",
+      "nominal_total": 60000,
+      "vest_years": 4,
+      "cliff_months": 12,
+      "strike_tax_notes": "4-yr vest, 1-yr cliff; verify preferred price and liquidity timeline."
+    },
+    "benefits_notes": "4% 401(k) match, commuter benefit, medical/dental",
+    "avg_rep_attainment_pct": 76,
+    "inbound_pct": 30
+  }
+]
