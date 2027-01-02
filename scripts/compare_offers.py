@@ -1,314 +1,271 @@
 #!/usr/bin/env python3
-"""Compare 1+ sales offers on Year-1 cash, commute impact, equity realism, and risk."""
+"""
+Deterministic job offer compensation & commute modeler for Job Search OS.
 
-from __future__ import annotations
+Compares one or more offers across Guaranteed, Conservative, Target, and Upside
+Year-1 cash, annualized equity scenarios (0x illiquid vs 1x vs 2x upside),
+commute cost & time using configurable transit presets, net Year-1 value, and
+effective hourly rate. Optionally reads candidate.location from job_os.config.json.
+Stdlib only.
+"""
 
 import argparse
-import csv
 import json
+import os
 import sys
-from pathlib import Path
-from typing import Any
 
-# Default round-trip daily commute assumptions (override per offer as needed).
-COMMUTE_DEFAULTS: dict[str, tuple[float, float]] = {
-    "bus": (12.00, 1.25),    # Transit bus + local transfer
-    "ferry": (22.00, 0.90),  # Commuter ferry
-    "rail": (11.50, 1.35),   # Commuter rail / light rail
+TRANSIT_PRESETS = {
+    "remote": {
+        "label": "Remote (no commute)",
+        "monthly_cost": 0.0,
+        "roundtrip_minutes": 0,
+        "days_per_week": 0,
+    },
+    "nyc_subway": {
+        "label": "NYC Subway / Local Transit",
+        "monthly_cost": 132.0,
+        "roundtrip_minutes": 50,
+        "days_per_week": 3,
+    },
+    "nj_transit_bus": {
+        "label": "Regional Bus / Light Rail",
+        "monthly_cost": 165.0,
+        "roundtrip_minutes": 75,
+        "days_per_week": 3,
+    },
+    "commuter_rail": {
+        "label": "Commuter Rail",
+        "monthly_cost": 320.0,
+        "roundtrip_minutes": 100,
+        "days_per_week": 3,
+    },
+    "drive_short": {
+        "label": "Drive (Short, <30 min each way)",
+        "monthly_cost": 220.0,
+        "roundtrip_minutes": 45,
+        "days_per_week": 3,
+    },
+    "drive_long": {
+        "label": "Drive (Long, 45+ min each way)",
+        "monthly_cost": 480.0,
+        "roundtrip_minutes": 105,
+        "days_per_week": 3,
+    },
+    "custom": {
+        "label": "Custom",
+        "monthly_cost": 0.0,
+        "roundtrip_minutes": 0,
+        "days_per_week": 0,
+    },
 }
 
 
-def fmt_usd(value: float) -> str:
-    sign = "-" if value < 0 else ""
-    return f"{sign}${abs(value):,.0f}"
+def _to_float(val, default=0.0):
+    if val is None or val == "":
+        return float(default)
+    return float(val)
 
 
-def compute_offer(raw: dict[str, Any]) -> dict[str, Any]:
-    company = str(raw.get("company", "Unknown"))
-    role = str(raw.get("role", "Account Executive"))
-    base = float(raw["base"])
-    ote = float(raw["ote"])
-    variable = max(0.0, ote - base)
-    base_pct = (base / ote * 100.0) if ote > 0 else 100.0
-    var_pct = 100.0 - base_pct
+def evaluate_offer(offer, home_base=None):
+    """Evaluate a single offer dict deterministically."""
+    company = str(offer.get("company", "Unknown Company"))
+    role_title = str(offer.get("role_title", "Unknown Role"))
+    work_mode = str(offer.get("work_mode", "Remote"))
 
-    ramp_months = int(raw.get("ramp_months", 0))
-    ramp_months = max(0, min(12, ramp_months))
-    draw_type = str(raw.get("draw_type", "none")).lower()
-    draw_pct = float(raw.get("draw_pct", 0.0))
-    signing_bonus = float(raw.get("signing_bonus", 0.0))
-    accelerator_rate = float(raw.get("accelerator_rate", 1.5))
-    commission_capped = bool(raw.get("commission_capped", False))
-    clawback_days = raw.get("clawback_days")
-    working_weeks = int(raw.get("working_weeks_per_year", 48))
-
-    work_mode = str(raw.get("work_mode", "Remote"))
-    office_days = int(raw.get("office_days_per_week", 0))
-    if work_mode.lower() == "remote":
-        office_days = 0
-    commute_mode = str(raw.get("commute_mode", "bus")).lower()
-
-    default_cost, default_hours = COMMUTE_DEFAULTS.get(commute_mode, COMMUTE_DEFAULTS["bus"])
-    daily_cost = float(raw.get("daily_commute_cost", default_cost)) if office_days > 0 else 0.0
-    daily_hours = float(raw.get("daily_commute_hours", default_hours)) if office_days > 0 else 0.0
-
-    weekly_commute_hours = office_days * daily_hours
-    annual_commute_hours = weekly_commute_hours * working_weeks
-    annual_commute_cost = office_days * working_weeks * daily_cost
-
-    monthly_var = variable / 12.0
-
-    # Conservative: 70% attainment + non-recoverable ramp draw floor when applicable.
-    if draw_type == "non-recoverable" and draw_pct > 0 and ramp_months > 0:
-        ramp_monthly_var = max(0.70, draw_pct) * monthly_var
+    base_salary = _to_float(offer.get("base_salary"), 0.0)
+    if offer.get("ote") is not None:
+        variable_target = max(0.0, _to_float(offer.get("ote"), base_salary) - base_salary)
     else:
-        ramp_monthly_var = 0.70 * monthly_var
-    cons_var = ramp_months * ramp_monthly_var + (12 - ramp_months) * 0.70 * monthly_var
-    cons_gross = base + cons_var + signing_bonus
+        variable_target = max(0.0, _to_float(offer.get("variable_target"), 0.0))
+    target_ote = base_salary + variable_target
 
-    # Target: 100% OTE + signing bonus.
-    target_gross = base + variable + signing_bonus
+    sign_on_bonus = _to_float(offer.get("sign_on_bonus"), 0.0)
+    ramp_guarantee = _to_float(offer.get("ramp_guarantee"), 0.0)
+    benefits_annual_value = _to_float(offer.get("benefits_annual_value"), 0.0)
 
-    # Upside: 125% attainment with accelerator on the 25% over-quota band (unless capped).
-    if commission_capped:
-        upside_var = variable
-    else:
-        upside_var = variable * (1.0 + 0.25 * accelerator_rate)
-    upside_gross = base + upside_var + signing_bonus
+    conservative_attainment = _to_float(offer.get("conservative_attainment"), 0.70)
+    target_attainment = _to_float(offer.get("target_attainment"), 1.00)
+    upside_attainment = _to_float(offer.get("upside_attainment"), 1.25)
 
-    cons_net = cons_gross - annual_commute_cost
-    target_net = target_gross - annual_commute_cost
-    upside_net = upside_gross - annual_commute_cost
+    year1_guaranteed_cash = base_salary + sign_on_bonus + ramp_guarantee
+    year1_conservative_cash = base_salary + sign_on_bonus + max(ramp_guarantee, variable_target * conservative_attainment)
+    year1_target_cash = base_salary + sign_on_bonus + max(ramp_guarantee, variable_target * target_attainment)
+    year1_upside_cash = base_salary + sign_on_bonus + max(ramp_guarantee, variable_target * upside_attainment)
 
-    total_annual_hours = (working_weeks * 40.0) + annual_commute_hours
-    eff_hourly_target = target_net / total_annual_hours if total_annual_hours > 0 else 0.0
+    equity_total_value = _to_float(offer.get("equity_total_value"), 0.0)
+    vesting_years = _to_float(offer.get("vesting_years"), 4.0)
+    if vesting_years <= 0:
+        vesting_years = 4.0
+    is_public = bool(offer.get("is_public", False))
 
-    equity = raw.get("equity") or {}
-    eq_type = str(equity.get("type", "None"))
-    eq_nominal = float(equity.get("nominal_total", 0.0))
-    eq_vest_years = int(equity.get("vest_years", 4))
-    eq_cliff_months = int(equity.get("cliff_months", 12))
-    eq_strike_notes = str(
-        equity.get("strike_tax_notes", "Verify 409A strike, preferred price, and exercise window.")
+    annual_equity_base = equity_total_value / vesting_years
+    annual_equity_conservative = annual_equity_base if is_public else 0.0
+    annual_equity_upside = annual_equity_base * 2.0
+
+    preset_key = offer.get("transit_preset")
+    if not preset_key:
+        preset_key = "remote" if "remote" in work_mode.lower() else "custom"
+    if preset_key not in TRANSIT_PRESETS:
+        raise ValueError(f"Unknown transit_preset: {preset_key!r}. Valid presets: {sorted(TRANSIT_PRESETS)}")
+    preset = TRANSIT_PRESETS[preset_key]
+
+    monthly_cost = (
+        _to_float(offer["commute_monthly_cost"])
+        if offer.get("commute_monthly_cost") is not None
+        else float(preset["monthly_cost"])
     )
-    eq_year1_nominal = (
-        (eq_nominal / eq_vest_years) if eq_vest_years > 0 and eq_cliff_months <= 12 else 0.0
+    roundtrip_minutes = (
+        _to_float(offer["commute_roundtrip_minutes"])
+        if offer.get("commute_roundtrip_minutes") is not None
+        else float(preset["roundtrip_minutes"])
     )
+    days_per_week = (
+        _to_float(offer["office_days_per_week"])
+        if offer.get("office_days_per_week") is not None
+        else float(preset["days_per_week"])
+    )
+    working_weeks = _to_float(offer.get("working_weeks_per_year"), 48.0)
+
+    annual_commute_cost = monthly_cost * 12.0
+    annual_commute_hours = round((roundtrip_minutes / 60.0) * days_per_week * working_weeks, 1)
+
+    net_year1_conservative_cash = year1_conservative_cash + benefits_annual_value - annual_commute_cost
+    net_year1_target_cash = year1_target_cash + benefits_annual_value - annual_commute_cost
+    net_year1_upside_cash = year1_upside_cash + benefits_annual_value - annual_commute_cost
+    effective_hourly_target = round(net_year1_target_cash / (2000.0 + annual_commute_hours), 2)
+
+    red_flags = list(offer.get("red_flags") or [])
 
     return {
         "company": company,
-        "role": role,
-        "base": base,
-        "variable": variable,
-        "ote": ote,
-        "split": f"{base_pct:.0f}/{var_pct:.0f}",
-        "ramp_months": ramp_months,
-        "draw_type": draw_type,
-        "draw_pct": draw_pct,
-        "signing_bonus": signing_bonus,
-        "accelerator_rate": accelerator_rate,
-        "commission_capped": commission_capped,
-        "clawback_days": clawback_days,
+        "role_title": role_title,
         "work_mode": work_mode,
-        "office_days": office_days,
-        "commute_mode": commute_mode if office_days > 0 else "none",
-        "working_weeks": working_weeks,
-        "weekly_commute_hours": weekly_commute_hours,
+        "home_base": home_base or "",
+        "transit_preset": preset_key,
+        "base_salary": round(base_salary, 2),
+        "variable_target": round(variable_target, 2),
+        "target_ote": round(target_ote, 2),
+        "sign_on_bonus": round(sign_on_bonus, 2),
+        "ramp_guarantee": round(ramp_guarantee, 2),
+        "benefits_annual_value": round(benefits_annual_value, 2),
+        "year1_guaranteed_cash": round(year1_guaranteed_cash, 2),
+        "year1_conservative_cash": round(year1_conservative_cash, 2),
+        "year1_target_cash": round(year1_target_cash, 2),
+        "year1_upside_cash": round(year1_upside_cash, 2),
+        "annual_equity_conservative": round(annual_equity_conservative, 2),
+        "annual_equity_base": round(annual_equity_base, 2),
+        "annual_equity_upside": round(annual_equity_upside, 2),
+        "is_public": is_public,
+        "annual_commute_cost": round(annual_commute_cost, 2),
         "annual_commute_hours": annual_commute_hours,
-        "annual_commute_cost": annual_commute_cost,
-        "cons_gross": cons_gross,
-        "target_gross": target_gross,
-        "upside_gross": upside_gross,
-        "cons_net": cons_net,
-        "target_net": target_net,
-        "upside_net": upside_net,
-        "eff_hourly_target": eff_hourly_target,
-        "eq_type": eq_type,
-        "eq_nominal": eq_nominal,
-        "eq_vest_years": eq_vest_years,
-        "eq_cliff_months": eq_cliff_months,
-        "eq_year1_nominal": eq_year1_nominal,
-        "eq_strike_notes": eq_strike_notes,
-        "benefits_notes": str(
-            raw.get("benefits_notes", "Confirm 401(k) match, medical, PTO, and WFH stipend.")
-        ),
-        "avg_rep_attainment_pct": raw.get("avg_rep_attainment_pct"),
-        "inbound_pct": raw.get("inbound_pct"),
+        "net_year1_conservative_cash": round(net_year1_conservative_cash, 2),
+        "net_year1_target_cash": round(net_year1_target_cash, 2),
+        "net_year1_upside_cash": round(net_year1_upside_cash, 2),
+        "effective_hourly_target": effective_hourly_target,
+        "red_flags": red_flags,
     }
 
 
-def render_markdown(title: str, offers: list[dict[str, Any]], home_base: str) -> str:
-    lines: list[str] = [
-        f"# {title}",
-        "",
-        f"**Home Base:** {home_base} (commute modeled at 48 working weeks/year unless overridden).",
-        "**Rule:** Paper equity is separated from guaranteed cash and OTE.",
-        "",
-        "## 1. Offer Snapshot & Structure",
-        "",
-        "| Company & Role | Base | Variable | OTE (Split) | Ramp & Draw | Signing Bonus | Work Mode |",
-        "| :--- | :---: | :---: | :---: | :--- | :---: | :--- |",
-    ]
+def _fmt_money(amount):
+    return f"${amount:,.0f}"
 
-    for o in offers:
-        draw_label = (
-            f"{o['ramp_months']} mo, {o['draw_pct']*100:.0f}% {o['draw_type']}"
-            if o["ramp_months"] > 0 and o["draw_type"] != "none"
-            else "None stated"
-        )
-        mode_label = (
-            "Remote (0 days)"
-            if o["office_days"] == 0
-            else f"{o['work_mode']} ({o['office_days']}x/wk, {o['commute_mode']})"
-        )
+
+def render_markdown(results, home_base=None):
+    """Render offer evaluation results as Markdown tables."""
+    lines = ["# Offer Comparison Model"]
+    if home_base:
+        lines.append(f"\n**Home Base:** {home_base}")
+    lines.append("")
+
+    lines.append("## 1. Cash Scenarios (Year 1)")
+    lines.append("| Company | Role | Base | Target OTE | Guaranteed | Conservative | Target | Upside |")
+    lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+    for r in results:
         lines.append(
-            f"| {o['company']} ({o['role']}) | {fmt_usd(o['base'])} | {fmt_usd(o['variable'])} | "
-            f"{fmt_usd(o['ote'])} ({o['split']}) | {draw_label} | {fmt_usd(o['signing_bonus'])} | {mode_label} |"
+            f"| {r['company']} | {r['role_title']} | {_fmt_money(r['base_salary'])} | "
+            f"{_fmt_money(r['target_ote'])} | {_fmt_money(r['year1_guaranteed_cash'])} | "
+            f"{_fmt_money(r['year1_conservative_cash'])} | {_fmt_money(r['year1_target_cash'])} | "
+            f"{_fmt_money(r['year1_upside_cash'])} |"
         )
+    lines.append("")
 
-    lines.extend(
-        [
-            "",
-            "## 2. Year-1 Cash Scenarios (Gross vs. Net After Commute)",
-            "",
-            "| Company | Conservative Gross (70%) | Target Gross (100%) | Upside Gross (125%) | Commute Cost/Yr | Commute Hrs (Wk / Yr) | Net Target Cash | Eff. Hourly (Target Net) |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
-        ]
-    )
-
-    for o in offers:
+    lines.append("## 2. Commute & Net Year-1 Value")
+    lines.append("| Company | Mode | Preset | Commute $/yr | Commute hrs/yr | Net Conservative | Net Target | Net Upside | Eff. $/hr |")
+    lines.append("| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+    for r in results:
         lines.append(
-            f"| {o['company']} | {fmt_usd(o['cons_gross'])} | {fmt_usd(o['target_gross'])} | "
-            f"{fmt_usd(o['upside_gross'])} | {fmt_usd(o['annual_commute_cost'])} | "
-            f"{o['weekly_commute_hours']:.2f} / {o['annual_commute_hours']:.0f} | "
-            f"{fmt_usd(o['target_net'])} | {fmt_usd(o['eff_hourly_target'])}/hr |"
+            f"| {r['company']} | {r['work_mode']} | `{r['transit_preset']}` | "
+            f"{_fmt_money(r['annual_commute_cost'])} | {r['annual_commute_hours']:.1f} | "
+            f"{_fmt_money(r['net_year1_conservative_cash'])} | {_fmt_money(r['net_year1_target_cash'])} | "
+            f"{_fmt_money(r['net_year1_upside_cash'])} | ${r['effective_hourly_target']:,.2f} |"
         )
+    lines.append("")
 
-    lines.extend(
-        [
-            "",
-            "| Company | Net Conservative (70%) | Net Target (100%) | Net Upside (125%) |",
-            "| :--- | :---: | :---: | :---: |",
-        ]
-    )
-    for o in offers:
+    lines.append("## 3. Annualized Equity Scenarios")
+    lines.append("| Company | Liquidity | Conservative / yr | Base (1x) / yr | Upside (2x) / yr |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: |")
+    for r in results:
+        liq = "Public" if r["is_public"] else "Private (illiquid)"
         lines.append(
-            f"| {o['company']} | {fmt_usd(o['cons_net'])} | {fmt_usd(o['target_net'])} | {fmt_usd(o['upside_net'])} |"
+            f"| {r['company']} | {liq} | {_fmt_money(r['annual_equity_conservative'])} | "
+            f"{_fmt_money(r['annual_equity_base'])} | {_fmt_money(r['annual_equity_upside'])} |"
         )
+    lines.append("")
 
-    lines.extend(
-        [
-            "",
-            "## 3. Equity Realism Check (Separate from Guaranteed Cash)",
-            "",
-            "| Company | Type | Nominal Total | Vesting / Cliff | Year-1 Nominal Vest | Strike & Tax Notes |",
-            "| :--- | :--- | :---: | :---: | :---: | :--- |",
-        ]
-    )
-    for o in offers:
-        vest_label = (
-            f"{o['eq_vest_years']}-yr vest / {o['eq_cliff_months']}-mo cliff"
-            if o["eq_nominal"] > 0
-            else "N/A"
-        )
-        lines.append(
-            f"| {o['company']} | {o['eq_type']} | {fmt_usd(o['eq_nominal'])} | "
-            f"{vest_label} | {fmt_usd(o['eq_year1_nominal'])} | {o['eq_strike_notes']} |"
-        )
-
-    lines.extend(
-        [
-            "",
-            "## 4. Red-Flag & Due-Diligence Checklist",
-            "",
-            "| Company | Commission Cap | Clawback | Draw Type | Avg Rep Attainment | Inbound Split | Benefits Notes |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :--- |",
-        ]
-    )
-    for o in offers:
-        cap_label = (
-            "CAPPED (Risk)"
-            if o["commission_capped"]
-            else f"Uncapped ({o['accelerator_rate']:.2f}x accel)"
-        )
-        claw_label = (
-            f"{o['clawback_days']} days"
-            if o["clawback_days"] not in (None, 0)
-            else "Verify in comp plan"
-        )
-        att_label = (
-            f"{o['avg_rep_attainment_pct']}%"
-            if o["avg_rep_attainment_pct"] is not None
-            else "Ask before signing"
-        )
-        inb_label = f"{o['inbound_pct']}%" if o["inbound_pct"] is not None else "Ask before signing"
-        lines.append(
-            f"| {o['company']} | {cap_label} | {claw_label} | {o['draw_type']} | {att_label} | {inb_label} | {o['benefits_notes']} |"
-        )
-
-    lines.extend(
-        [
-            "",
-            "### Questions to Confirm Before Signing",
-            "1. What percentage of active reps in this segment hit 100%+ of quota over the last two quarters?",
-            "2. Is the ramp draw non-recoverable, or can early shortfalls carry forward against future commission?",
-            "3. What is the exact commission cap (if any), accelerator threshold, and clawback trigger on churn?",
-            "4. What share of closed-won deals comes from SDR/inbound handoffs vs. self-sourced outbound?",
-            "5. For private equity grants: what is the current 409A strike price, last preferred share price, and post-termination exercise window?",
-            "",
-        ]
-    )
+    lines.append("## 4. Red Flags & Items to Clarify")
+    any_flags = False
+    for r in results:
+        if r["red_flags"]:
+            any_flags = True
+            lines.append(f"### {r['company']} ({r['role_title']})")
+            for flag in r["red_flags"]:
+                lines.append(f"- {flag}")
+    if not any_flags:
+        lines.append("None flagged.")
+    lines.append("")
 
     return "\n".join(lines)
 
 
-def write_csv(path: Path, offers: list[dict[str, Any]]) -> None:
-    if not offers:
-        return
-    fieldnames = list(offers[0].keys())
-    with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(offers)
+def _load_home_base_from_config(config_path):
+    if not config_path or not os.path.isfile(config_path):
+        return None
+    with open(config_path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    return (cfg.get("candidate") or {}).get("location") or None
 
 
-def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Compare sales offers and write Markdown/CSV models.")
-    parser.add_argument("--input", required=True, help="JSON file containing a list of offer objects")
-    parser.add_argument("--out-md", required=True, help="Output Markdown path")
-    parser.add_argument("--out-csv", default=None, help="Optional output CSV path")
-    parser.add_argument("--title", default="Offer & Comp Comparison Model", help="Markdown H1 title")
-    parser.add_argument("--home-base", default="Metro Area", help="Candidate home base label")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Model and compare job offers deterministically.")
+    parser.add_argument("--offers", required=True, help="Path to JSON file (list of offers or {'offers': [...]})")
+    parser.add_argument("--config", default=None, help="Optional path to job_os.config.json (reads candidate.location)")
+    parser.add_argument("--home-base", default=None, help="Override home location label")
+    parser.add_argument("--out", default=None, help="Optional output path for Markdown report")
+    parser.add_argument("--json", action="store_true", help="Print JSON results instead of Markdown")
     args = parser.parse_args(argv)
 
-    input_path = Path(args.input)
-    if not input_path.is_file():
-        print(f"ERROR: input file not found: {input_path}", file=sys.stderr)
+    with open(args.offers, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    offers = raw["offers"] if isinstance(raw, dict) else raw
+    if not isinstance(offers, list) or not offers:
+        print("Error: --offers JSON must contain a non-empty list of offer objects.", file=sys.stderr)
         return 2
 
-    raw_data = json.loads(input_path.read_text(encoding="utf-8"))
-    if isinstance(raw_data, dict):
-        raw_offers = [raw_data]
-    elif isinstance(raw_data, list) and raw_data:
-        raw_offers = raw_data
+    home_base = args.home_base or _load_home_base_from_config(args.config)
+    results = [evaluate_offer(item, home_base=home_base) for item in offers]
+    markdown = render_markdown(results, home_base=home_base)
+
+    if args.out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(markdown)
+
+    if args.json:
+        print(json.dumps({"home_base": home_base, "offers": results}, indent=2))
     else:
-        print("ERROR: input JSON must be an offer object or non-empty list of offer objects.", file=sys.stderr)
-        return 2
-
-    computed = [compute_offer(item) for item in raw_offers]
-    out_md = Path(args.out_md)
-    out_md.parent.mkdir(parents=True, exist_ok=True)
-    out_md.write_text(render_markdown(args.title, computed, args.home_base), encoding="utf-8")
-    print(f"Wrote Markdown model: {out_md}")
-
-    if args.out_csv:
-        out_csv = Path(args.out_csv)
-        out_csv.parent.mkdir(parents=True, exist_ok=True)
-        write_csv(out_csv, computed)
-        print(f"Wrote CSV model: {out_csv}")
-
+        print(markdown)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    sys.exit(main())

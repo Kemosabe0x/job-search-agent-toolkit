@@ -1,0 +1,62 @@
+{
+  "version": "1.0",
+  "sheets": [
+    {
+      "name": "Pipeline",
+      "frozen_rows": 1,
+      "columns": [
+        { "col": "A", "name": "Job_Key", "type": "string", "description": "Primary key: Company|Role_Title|Posting_ID" },
+        { "col": "B", "name": "Date_Found", "type": "date", "format": "YYYY-MM-DD" },
+        { "col": "C", "name": "Date_Posted", "type": "date_or_unknown" },
+        { "col": "D", "name": "Lane", "type": "string" },
+        { "col": "E", "name": "Company", "type": "string" },
+        { "col": "F", "name": "Role_Title", "type": "string" },
+        { "col": "G", "name": "Work_Mode", "type": "string" },
+        { "col": "H", "name": "Location_Verified", "type": "string", "aliases": ["NJ_NY_Verified"] },
+        { "col": "I", "name": "Base_Min", "type": "currency" },
+        { "col": "J", "name": "OTE_Min", "type": "currency" },
+        { "col": "K", "name": "OTE_Max", "type": "currency" },
+        { "col": "L", "name": "Fit_Score", "type": "integer", "range": [1, 5] },
+        { "col": "M", "name": "Resume_Track", "type": "string" },
+        { "col": "N", "name": "Status", "type": "enum", "values": ["New", "Reviewing", "Applied", "Recruiter Screen", "Hiring Mgr", "Final", "Offer", "Rejected", "Closed", "Filtered Out"] },
+        { "col": "O", "name": "Apply_URL", "type": "url" },
+        { "col": "P", "name": "Fit_Notes_Red_Flags", "type": "string" },
+        { "col": "Q", "name": "Next_Action_Date", "type": "date", "format": "YYYY-MM-DD" }
+      ]
+    },
+    {
+      "name": "Dashboard",
+      "frozen_rows": 1,
+      "kpis": [
+        { "row": 2, "label": "Total Active Leads", "formula": "=COUNTIFS(Pipeline!A2:A1000, \"<>\", Pipeline!N2:N1000, \"<>Rejected\", Pipeline!N2:N1000, \"<>Filtered Out\")" },
+        { "row": 3, "label": "Total Applied", "formula": "=COUNTIF(Pipeline!N2:N1000, \"Applied\") + COUNTIF(Pipeline!N2:N1000, \"Recruiter Screen\") + COUNTIF(Pipeline!N2:N1000, \"Hiring Mgr\") + COUNTIF(Pipeline!N2:N1000, \"Final\") + COUNTIF(Pipeline!N2:N1000, \"Offer\")" },
+        { "row": 4, "label": "Active Interviews", "formula": "=COUNTIF(Pipeline!N2:N1000, \"Recruiter Screen\") + COUNTIF(Pipeline!N2:N1000, \"Hiring Mgr\") + COUNTIF(Pipeline!N2:N1000, \"Final\")" },
+        { "row": 5, "label": "Avg OTE Low", "formula": "=IFERROR(AVERAGEIFS(Pipeline!J2:J1000, Pipeline!J2:J1000, \">0\", Pipeline!N2:N1000, \"<>Rejected\", Pipeline!N2:N1000, \"<>Filtered Out\"), 0)" },
+        { "row": 6, "label": "High-Priority Unapplied (Fit_Score >= 4)", "formula": "=COUNTIFS(Pipeline!L2:L1000, \">=4\", Pipeline!N2:N1000, \"New\") + COUNTIFS(Pipeline!L2:L1000, \">=4\", Pipeline!N2:N1000, \"Reviewing\")" }
+      ]
+    },
+    {
+      "name": "Exclusions_Config",
+      "frozen_rows": 1,
+      "columns": [
+        { "col": "A", "name": "Rule_Type", "type": "enum", "values": ["Company", "Industry", "Title_Keyword", "Comp_Floor"] },
+        { "col": "B", "name": "Value", "type": "string" },
+        { "col": "C", "name": "Reason", "type": "string" }
+      ]
+    },
+    {
+      "name": "Kanban_Board",
+      "frozen_rows": 3,
+      "columns": [
+        { "col": "A", "label": "NEW", "status": "New" },
+        { "col": "B", "label": "APPLIED", "status": "Applied" },
+        { "col": "C", "label": "RECRUITER SCREEN", "status": "Recruiter Screen" },
+        { "col": "D", "label": "HIRING MGR", "status": "Hiring Mgr" },
+        { "col": "E", "label": "FINAL", "status": "Final" },
+        { "col": "F", "label": "OFFER", "status": "Offer" },
+        { "col": "G", "label": "REJECTED", "status": "Rejected" },
+        { "col": "H", "label": "CLOSED / FILTERED", "statuses": ["Closed", "Filtered Out"] }
+      ]
+    }
+  ]
+}

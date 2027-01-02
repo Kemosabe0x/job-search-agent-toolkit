@@ -1,0 +1,40 @@
+{
+  "disallow_em_dash": true,
+  "disallow_en_dash_break": true,
+  "banned_terms": [
+    "resonates most",
+    "high-stakes",
+    "seamlessly",
+    "landscape",
+    "delve",
+    "elevate",
+    "spearheaded",
+    "synergy",
+    "synergies",
+    "guarded inquiry",
+    "smoothest closes",
+    "thrive in fast-paced environments",
+    "leveraging",
+    "results-driven",
+    "dynamic"
+  ],
+  "contrast_patterns": [
+    {
+      "pattern": "\\bit wasn['\\u2019]t just\\b",
+      "description": "AI contrast template: 'it wasn't just'"
+    },
+    {
+      "pattern": "\\brather than\\b",
+      "description": "AI contrast template: 'rather than'"
+    },
+    {
+      "pattern": "\\binstead of\\b",
+      "description": "AI contrast template: 'instead of'"
+    },
+    {
+      "pattern": "\\bmore than just\\b",
+      "description": "AI contrast template: 'more than just'"
+    }
+  ],
+  "skip_keys": ["url", "link_url", "apply_url"]
+}

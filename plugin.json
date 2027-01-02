@@ -1,0 +1,12 @@
+{
+  "name": "job-search-os",
+  "displayName": "Job Search OS",
+  "version": "2.0.0",
+  "logo": "assets/logo.svg",
+  "description": "End-to-end AI job search system: guided onboarding, deterministic 0-100 ROI pipeline scoring, grounded 1-page ATS resume & cover letter builder, voice-audited outreach across any mailbox, dual-synced Google Sheets/Excel pipeline, interview prep, and offer modeling.",
+  "suggestedPrompts": [
+    "Set up my job search workspace, master resume, voice profile, and tracker",
+    "Research this job posting URL, score fit, and build a tailored application kit",
+    "Run today's pipeline sprint and draft follow-up outreach for active applications"
+  ]
+}

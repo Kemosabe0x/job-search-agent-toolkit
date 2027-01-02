@@ -1,65 +1,44 @@
 ---
 name: offer-comp-model
-description: Model and compare 1 or more sales job offers or late-stage compensation bands across Conservative/Target/Upside Year-1 cash, commute cost and hours from a configurable home base, equity realism, and red-flag clauses, then draft voice-compliant counter-offer scripts. Use when evaluating an offer, comparing multiple offers, checking comp bands, or preparing a salary/ramp negotiation.
+description: Model and compare job offers side-by-side (base, OTE/bonus realism, equity scenarios, benefits, commute/work-mode cost, and workplace-profile role fit) and draft grounded, voice-audited negotiation scripts. Use when evaluating an offer, comparing multiple offers, or preparing a counter-offer.
 ---
 
-# Offer & Comp Model
+# Offer & Compensation Model
 
-Produce an apples-to-apples cash and risk model for 1 or more offers (saved to `03_Offers_Comp_Models/`), plus a plainspoken negotiation script that passes your voice profile.
+Evaluate one or more job offers with plainspoken math, realistic downside/upside modeling, and grounded negotiation scripts saved in `03_Offers_Comp_Models/`.
 
-## Key Paths & Constants
-- Workspace: `<WORKSPACE_DIR>`
-- Calculator script: `scripts/compare_offers.py`
-- Voice-audit script: `scripts/audit_outreach.py`
-- Voice profile: `<VOICE_PROFILE_MD>` (see `examples/voice_profile.example.md`)
-- Local output folder: `03_Offers_Comp_Models/`
-- Google Drive output folder: `<DRIVE_OFFERS_FOLDER_ID>`
-- Candidate home base: `<HOME_BASE>`
-
-## Default Commute Presets (48 Working Weeks/Yr)
-- `bus`: `$12.00`/day, `1.25` hrs/day round-trip
-- `ferry`: `$22.00`/day, `0.90` hrs/day round-trip
-- `rail`: `$11.50`/day, `1.35` hrs/day round-trip
-- `Remote`: `$0`/day, `0` hrs/day
-- Override per offer with `daily_commute_cost`, `daily_commute_hours`, or `working_weeks_per_year` when exact numbers are known.
+`<PLUGIN_DIR>` refers to the directory containing this plugin's `plugin.json`.
 
 ## Workflow
 
-### 1. Gather Inputs into JSON
-Write `/tmp/offers_input.json` as a JSON array of offer objects (see `examples/offers_sample.json` for schema): `base`, `ote`, `ramp_months`, `draw_type` (`non-recoverable`|`recoverable`|`none`), `draw_pct`, `signing_bonus`, `accelerator_rate`, `commission_capped`, `clawback_days`, `work_mode`, `office_days_per_week`, `commute_mode`, `equity` (`{type, nominal_total, vest_years, cliff_months, strike_tax_notes}`), `benefits_notes`, `avg_rep_attainment_pct`, `inbound_pct`.
+### 1. Gather Offer Details & Config
+- Read `<workspace>/job_os.config.json` (lane comp floors, `target_metros`, `work_modes`, `candidate.location`) and `paths.workplace_profile` (if present).
+- Capture exact terms for each offer (ask clearly for anything missing rather than assuming):
+  - Base salary, variable/bonus/commission target (OTE), realistic attainment/ramp guarantee, sign-on bonus.
+  - Equity: grant value/shares, vesting schedule, cliff, valuation/preferred price, liquidity realism (public vs. private).
+  - Benefits: 401(k) match, health/dental premiums, PTO, stipends.
+  - Work mode & commute: transit preset (`remote`, `nyc_subway`, `nj_transit_bus`, `commuter_rail`, `drive_short`, `drive_long`, or `custom`) and/or explicit monthly cost, round-trip minutes, and office days/week.
 
-### 2. Run `scripts/compare_offers.py`
-```bash
-python3 scripts/compare_offers.py \
-  --input /tmp/offers_input.json \
-  --out-md "03_Offers_Comp_Models/<Company_or_Comparison>_Model.md" \
-  --out-csv "03_Offers_Comp_Models/<Company_or_Comparison>_Model.csv" \
-  --home-base "<HOME_BASE>" \
-  --title "<Company or Comparison> Comp Model"
-```
-(Omit `--out-csv` when only Markdown is needed.)
+### 2. Run Deterministic Offer Calculator & Save Model
+1. Write structured offer inputs to `03_Offers_Comp_Models/offers_<YYYY-MM-DD>.json` (array of offer objects or `{"offers": [...]}`).
+2. Run `<PLUGIN_DIR>/scripts/compare_offers.py` to generate deterministic Cash, Commute/Net Year-1, and Equity tables:
+   ```bash
+   python3 <PLUGIN_DIR>/scripts/compare_offers.py \
+     --config "<workspace>/job_os.config.json" \
+     --offers "03_Offers_Comp_Models/offers_<YYYY-MM-DD>.json" \
+     --out "03_Offers_Comp_Models/Offer_Comparison_<YYYY-MM-DD>.md"
+   ```
+   Pass `--home-base "<city/state>"` to override `candidate.location`, or `--json` for structured output.
+3. Append two qualitative sections to `03_Offers_Comp_Models/Offer_Comparison_<YYYY-MM-DD>.md`:
+   - **Role-Fit & Stress-Test Score:** Map each offer against `workplace_profile.md` green lights/red flags (growth path, autonomy, clarity of targets, manager quality) and the candidate's long-term lane goals.
+   - **Clear Recommendation & Key Risks to Clarify:** Exact questions to ask before signing (quota attainment %, ramp draw, equity strike/409A, severance/acceleration).
 
-### 3. Draft Negotiation / Counter-Offer Script
-Provide a concise, plainspoken counter-offer email and a short live-call script anchored on the highest-leverage lever:
-- Base salary bump (best guaranteed floor)
-- Non-recoverable ramp guarantee (de-risks months 1-3 while building territory)
-- Signing bonus (one-time bridge if base band is locked)
-
-### 4. Voice-Audit Gate
-Run the voice checker on the generated model and drafted counter-offer copy, fixing any violation until exit code `0`:
-```bash
-python3 scripts/audit_outreach.py \
-  "03_Offers_Comp_Models/<Company_or_Comparison>_Model.md"
-```
-Zero em-dashes, zero en-dashes, zero AI contrast templates, zero banned buzzwords, and zero tidy wrap-up sentences.
-
-### 5. Optional Google Drive Mirror
-Only when explicitly requested by the user, mirror the finalized model file(s) to `<DRIVE_OFFERS_FOLDER_ID>`:
-```bash
-gdrive mutate upload "03_Offers_Comp_Models/<Company_or_Comparison>_Model.md" --parent <DRIVE_OFFERS_FOLDER_ID>
-```
-
-## Hard Guardrails
-- **Draft and model only:** Never send negotiation emails or accept/decline offers.
-- **Cash vs. equity separation:** Keep unvested/illiquid paper equity separate from guaranteed Year-1 cash and OTE totals.
-- **Offline pin:** Keep your local skills directory pinned offline if using a cloud-synced drive so FileProvider never evicts `scripts/compare_offers.py`.
+### 3. Draft Negotiation Script (Voice-Audited)
+- Provide a short, calm, grounded counter-offer email and phone talk track (anchoring on market data, competing leverage if real, and specific ask: base, sign-on, equity, or ramp guarantee).
+- Audit the script with `<PLUGIN_DIR>/scripts/voice_audit.py`:
+  ```bash
+  python3 <PLUGIN_DIR>/scripts/voice_audit.py \
+    --config "<workspace>/job_os.config.json" \
+    --file "03_Offers_Comp_Models/<script_file>.md"
+  ```
+- Save as a draft only (never send automatically).

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-Full-pipeline ROI scorer and daily sprint board generator for Jobs Q4 2026.
+Full-pipeline ROI scorer and daily sprint board generator for Job Search OS.
 
 Reads the tab-separated export of Pipeline!A1:Q500 (from `gsheets readonly read`),
-scans 02_Company_Research/ using directory metadata only (never opening cloud-synced
-compressed,dataless files), scores every Status='New' row on a deterministic 0-100
-ROI scale, outputs Sections A-D in full (zero truncation on backlog), and optionally
-writes 02_Company_Research/_daily_sniper_queue.json for the 8:35 AM Sniper Kit Builder.
+scans the configured research directory (default 02_Company_Research/) using
+directory metadata only (never opening cloud-synced compressed,dataless files),
+scores every Status='New' row on a deterministic 0-100 ROI scale, outputs
+Sections A-D in full (zero truncation on backlog), and optionally writes
+02_Company_Research/_daily_sniper_queue.json for the Sniper Kit Builder.
+Stdlib only.
 """
 
 import argparse
@@ -32,6 +34,13 @@ HOOK_KEYWORDS = (
     "automation",
     "lending",
     "payments",
+    "onboarding",
+    "implementation",
+    "troubleshooting",
+    "support engineer",
+    "customer success",
+    "revops",
+    "sales ops",
 )
 GATE_KEYWORDS = ("loom", "video", "assignment", "take-home", "case study")
 
@@ -55,6 +64,28 @@ def parse_date(val):
         except ValueError:
             continue
     return None
+
+
+def load_config(config_path=None, workspace=None):
+    """Load job_os.config.json if specified or present in workspace."""
+    resolved_ws = os.path.abspath(workspace) if workspace else os.path.abspath(DEFAULT_WORKSPACE)
+    cfg_path = None
+    if config_path:
+        cfg_path = os.path.abspath(config_path)
+    else:
+        cand = os.path.join(resolved_ws, "job_os.config.json")
+        if os.path.isfile(cand):
+            cfg_path = cand
+
+    if cfg_path and os.path.isfile(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not workspace:
+            ws_from_cfg = cfg.get("workspace_root") or os.path.dirname(cfg_path)
+            resolved_ws = os.path.abspath(ws_from_cfg)
+        return cfg, resolved_ws
+
+    return {}, resolved_ws
 
 
 def scan_existing_kits(research_dir):
@@ -94,6 +125,140 @@ def load_tsv_rows(tsv_path):
     return rows
 
 
+def is_debt_role(row):
+    lane = (row.get("Lane") or "").lower()
+    track = (row.get("Resume_Track") or "").lower()
+    blob = f"{row.get('Role_Title', '')} {row.get('Fit_Notes_Red_Flags', '')}".lower()
+    if "debt" in lane or "tax" in lane or "financial_closing" in track:
+        return True
+    return any(
+        term in blob
+        for term in (
+            "debt relief",
+            "debt settlement",
+            "debt consolidation",
+            "debt resolution",
+            "certified debt",
+        )
+    )
+
+
+def is_cx_role(row):
+    lane = (row.get("Lane") or "").lower()
+    track = (row.get("Resume_Track") or "").lower()
+    title = (row.get("Role_Title") or "").lower()
+    if any(
+        k in track
+        for k in (
+            "cx",
+            "customer_experience",
+            "tech_support",
+            "technical_support",
+            "csm",
+            "implementation",
+        )
+    ):
+        return True
+    if any(
+        k in lane
+        for k in (
+            "cx",
+            "customer experience",
+            "customer success",
+            "technical support",
+            "implementation",
+            "revops",
+        )
+    ):
+        return True
+    return any(
+        term in title
+        for term in (
+            "technical support engineer",
+            "customer support engineer",
+            "customer success manager",
+            "customer experience",
+            "implementation manager",
+            "implementation specialist",
+            "onboarding specialist",
+            "onboarding manager",
+            "forward-deployed support",
+            "forward deployed support",
+            "solutions support",
+            "revenue operations",
+            "revops",
+            "sales operations",
+            "sales ops",
+        )
+    )
+
+
+def match_config_lane(row, config=None):
+    """Match a pipeline row to a configured lane in job_os.config.json, if any."""
+    lanes = (config or {}).get("lanes") or []
+    if not lanes:
+        return None
+
+    row_track = (row.get("Resume_Track") or "").strip().lower()
+    if row_track:
+        for lane in lanes:
+            if (lane.get("resume_track") or "").strip().lower() == row_track:
+                return lane
+
+    row_lane = (row.get("Lane") or "").strip().lower()
+    if row_lane:
+        for lane in lanes:
+            lid = (lane.get("id") or "").strip().lower()
+            label = (lane.get("label") or "").strip().lower()
+            if row_lane in (lid, label):
+                return lane
+
+    blob = f"{row.get('Lane', '')} {row.get('Role_Title', '')} {row.get('Fit_Notes_Red_Flags', '')}".lower()
+    best_lane = None
+    best_hits = 0
+    for lane in lanes:
+        keywords = lane.get("keywords") or []
+        hits = sum(1 for kw in keywords if kw and kw.lower() in blob)
+        if hits > best_hits:
+            best_hits = hits
+            best_lane = lane
+    return best_lane
+
+
+def resume_track_for(row, config=None):
+    lane = match_config_lane(row, config=config)
+    if lane and lane.get("resume_track"):
+        return lane["resume_track"]
+    if is_debt_role(row):
+        return "Financial_Closing"
+    if is_cx_role(row):
+        return "CX_TechSupport"
+    return "Commercial_AI"
+
+
+def profile_for(row, config=None):
+    lane = match_config_lane(row, config=config)
+    if lane and lane.get("profile_path"):
+        return lane["profile_path"]
+    if is_debt_role(row):
+        return "01_Resumes/profiles/debt_settlement.json"
+    if is_cx_role(row):
+        return "01_Resumes/profiles/cx_technical_support.json"
+    return "01_Resumes/profiles/commercial_ai_ae.json"
+
+
+def master_pdf_for(row, config=None, file_prefix=None):
+    lane = match_config_lane(row, config=config)
+    if lane and lane.get("master_pdf_name"):
+        return lane["master_pdf_name"]
+    prefix = file_prefix or ((config or {}).get("candidate") or {}).get("file_prefix") or "Candidate"
+    if is_debt_role(row):
+        return f"{prefix}_Debt_Settlement_Master.pdf"
+    if is_cx_role(row):
+        return f"{prefix}_CX_Technical_Support_Master.pdf"
+    return f"{prefix}_Commercial_AI_AE_Master.pdf"
+
+
 def estimate_effective_ote(row):
     ote_max = parse_money(row.get("OTE_Max"))
     if ote_max > 0:
@@ -103,6 +268,9 @@ def estimate_effective_ote(row):
         return ote_min
     base_min = parse_money(row.get("Base_Min"))
     if base_min > 0:
+        if is_cx_role(row):
+            # CX / Technical Support / Implementation roles are mostly base pay (avoid 1.8x sales OTE inflation)
+            return base_min
         return int(round(base_min * 1.8))
     return 0
 
@@ -198,30 +366,6 @@ def extract_tuning_angle(row):
     return short
 
 
-def is_debt_role(row):
-    lane = (row.get("Lane") or "").lower()
-    track = (row.get("Resume_Track") or "").lower()
-    blob = f"{row.get('Role_Title', '')} {row.get('Fit_Notes_Red_Flags', '')}".lower()
-    if "debt" in lane or "tax" in lane or "financial_closing" in track:
-        return True
-    return any(
-        term in blob
-        for term in (
-            "debt relief",
-            "debt settlement",
-            "debt consolidation",
-            "debt resolution",
-            "certified debt",
-        )
-    )
-
-
-def master_pdf_for(row):
-    if is_debt_role(row):
-        return "Candidate_Debt_Settlement_Master.pdf"
-    return "Candidate_Commercial_AI_AE_Master.pdf"
-
-
 def is_sniper_candidate(row, meta):
     if is_debt_role(row):
         return False
@@ -229,13 +373,34 @@ def is_sniper_candidate(row, meta):
         return False
     mode = (row.get("Work_Mode") or "").lower()
     notes = (row.get("Fit_Notes_Red_Flags") or "").lower()
+    if is_cx_role(row):
+        if meta["eff_ote"] >= 90_000:
+            return True
+        if "hybrid" in mode or "on-site" in mode or "onsite" in mode:
+            return True
+        return any(
+            k in notes
+            for k in (
+                "api",
+                "sql",
+                "python",
+                "mcp",
+                "llm",
+                "ai",
+                "salesforce",
+                "hubspot",
+                "implementation",
+                "onboarding",
+                "troubleshooting",
+            )
+        )
     if meta["eff_ote"] >= 160_000:
         return True
     if "hybrid" in mode or "on-site" in mode or "onsite" in mode:
         return True
     if any(
         k in notes
-        for k in ("agent", "mcp", "spinwheel", "claude", "llm", "ai-builder", "build", "founding", "api")
+        for k in ("agent", "mcp", "claude", "llm", "ai-builder", "build", "founding", "api")
     ):
         return True
     return False
@@ -251,6 +416,10 @@ def backlog_action_tag(row, meta):
         return "Skip / Archive (Fit 3)"
     if is_debt_role(row):
         return "Verify Live -> Blast (Debt PDF)" if meta["age_days"] > 14 else "Blast (Debt PDF)"
+    if is_cx_role(row):
+        if meta["age_days"] > 14:
+            return "Verify Live -> Blast (CX PDF)"
+        return "Sniper Next (CX)" if is_sniper_candidate(row, meta) else "Blast (CX PDF)"
     mode = (row.get("Work_Mode") or "").lower()
     if meta["age_days"] > 14:
         if meta["eff_ote"] >= 220_000 and ("hybrid" in mode or "on-site" in mode or "onsite" in mode):
@@ -268,14 +437,34 @@ def md_escape(text):
 def main():
     parser = argparse.ArgumentParser(description="Score full job pipeline and output daily sprint board.")
     parser.add_argument("--tsv", required=True, help="Path to TSV exported from Pipeline!A1:Q500")
-    parser.add_argument("--workspace", default=DEFAULT_WORKSPACE, help="Workspace root directory")
+    parser.add_argument("--config", default=None, help="Path to job_os.config.json")
+    parser.add_argument("--workspace", default=None, help="Workspace root directory")
+    parser.add_argument("--file-prefix", default=None, help="Override candidate filename prefix for master PDFs")
+    parser.add_argument("--sender-email", default=None, help="Override inbox-monitoring email label in footer")
     parser.add_argument("--today", default=None, help="Override today's date (YYYY-MM-DD)")
-    parser.add_argument("--write-handoff", action="store_true", help="Write 02_Company_Research/_daily_sniper_queue.json")
+    parser.add_argument("--write-handoff", action="store_true", help="Write <research_dir>/_daily_sniper_queue.json")
     parser.add_argument("--include-followups", action="store_true", help="Print overdue Applied follow-ups section")
     args = parser.parse_args()
 
+    config, workspace_root = load_config(config_path=args.config, workspace=args.workspace)
+    paths_cfg = config.get("paths") or {}
+    cadence_cfg = config.get("cadence") or {}
+    candidate_cfg = config.get("candidate") or {}
+    mailbox_cfg = config.get("mailbox") or {}
+
+    research_rel = paths_cfg.get("research_dir") or "02_Company_Research"
+    research_dir = research_rel if os.path.isabs(research_rel) else os.path.join(workspace_root, research_rel)
+    file_prefix = args.file_prefix or candidate_cfg.get("file_prefix") or "Candidate"
+    sender_email = (
+        args.sender_email
+        or mailbox_cfg.get("sender_email")
+        or candidate_cfg.get("email")
+        or "your-email@example.com"
+    )
+    daily_sniper_target = int(cadence_cfg.get("daily_sniper_target") or 5)
+    daily_blast_target = int(cadence_cfg.get("daily_blast_target") or 3)
+
     today = parse_date(args.today) if args.today else datetime.date.today()
-    research_dir = os.path.join(args.workspace, "02_Company_Research")
     kits = scan_existing_kits(research_dir)
     rows = load_tsv_rows(args.tsv)
 
@@ -292,7 +481,9 @@ def main():
         meta["has_kit"] = has_kit
         scored_new.append((meta, r))
 
-    scored_new.sort(key=lambda x: (-x[0]["roi"], -x[0]["fit"], x[0]["age_days"], -x[0]["eff_ote"], x[1].get("Company", "")))
+    scored_new.sort(
+        key=lambda x: (-x[0]["roi"], -x[0]["fit"], x[0]["age_days"], -x[0]["eff_ote"], x[1].get("Company", ""))
+    )
 
     # A. Active interviews + New rows with existing kit & explicit custom gate (e.g. Loom/video)
     finish_line = []
@@ -316,19 +507,19 @@ def main():
     sniper_picks = []
     chosen_keys = set()
 
-    # Reserve up to 3 Blast Lane roles (remote/debt SMB SaaS without needing custom dossier)
+    # Reserve up to daily_blast_target Blast Lane roles (remote/debt roles without custom dossier)
     for meta, r in no_kit_fit4:
-        if len(blast_picks) >= 3:
+        if len(blast_picks) >= daily_blast_target:
             break
         key = r.get("Job_Key") or (r.get("Company"), r.get("Role_Title"))
         if is_blast_candidate(r) and not is_sniper_candidate(r, meta):
             blast_picks.append((meta, r))
             chosen_keys.add(key)
 
-    # If fewer than 3 pure Blast picks, fill from remaining remote/debt Fit >= 4 roles
-    if len(blast_picks) < 3:
+    # If fewer than daily_blast_target pure Blast picks, fill from remaining remote/debt Fit >= 4 roles
+    if len(blast_picks) < daily_blast_target:
         for meta, r in no_kit_fit4:
-            if len(blast_picks) >= 3:
+            if len(blast_picks) >= daily_blast_target:
                 break
             key = r.get("Job_Key") or (r.get("Company"), r.get("Role_Title"))
             if key in chosen_keys:
@@ -337,9 +528,9 @@ def main():
                 blast_picks.append((meta, r))
                 chosen_keys.add(key)
 
-    # Pick up to 5 Sniper Lane roles (fresh <= 14d, non-debt, high-signal, no existing kit yet)
+    # Pick up to daily_sniper_target Sniper Lane roles (fresh <= 14d, non-debt, high-signal, no kit yet)
     for meta, r in no_kit_fit4:
-        if len(sniper_picks) >= 5:
+        if len(sniper_picks) >= daily_sniper_target:
             break
         key = r.get("Job_Key") or (r.get("Company"), r.get("Role_Title"))
         if key in chosen_keys:
@@ -370,11 +561,27 @@ def main():
                     "apply_url": r.get("Apply_URL", ""),
                     "fit_score": meta["fit"],
                     "work_mode": r.get("Work_Mode", ""),
+                    "resume_track": resume_track_for(r, config=config),
+                    "profile_path": profile_for(r, config=config),
+                    "master_pdf": master_pdf_for(r, config=config, file_prefix=file_prefix),
                     "tuning_angle": extract_tuning_angle(r),
                 }
                 for meta, r in sniper_picks
             ],
             "blast_companies": [r.get("Company", "") for _, r in blast_picks],
+            "blast_picks": [
+                {
+                    "company": r.get("Company", ""),
+                    "role_title": r.get("Role_Title", ""),
+                    "apply_url": r.get("Apply_URL", ""),
+                    "fit_score": meta["fit"],
+                    "work_mode": r.get("Work_Mode", ""),
+                    "resume_track": resume_track_for(r, config=config),
+                    "profile_path": profile_for(r, config=config),
+                    "master_pdf": master_pdf_for(r, config=config, file_prefix=file_prefix),
+                }
+                for meta, r in blast_picks
+            ],
         }
         os.makedirs(research_dir, exist_ok=True)
         with open(handoff_path, "w", encoding="utf-8") as f:
@@ -406,7 +613,7 @@ def main():
         for meta, r in finish_line:
             print(
                 f"| {md_escape(r.get('Company'))} | {md_escape(r.get('Role_Title'))} | "
-                f"`New (Finish Kit)` | Custom gate (e.g. Loom/video) · Folder: `02_Company_Research/{meta['folder_name']}/` | "
+                f"`New (Finish Kit)` | Custom gate (e.g. Loom/video) · Folder: `{research_rel}/{meta['folder_name']}/` | "
                 f"[Link]({r.get('Apply_URL', '')}) |"
             )
     print()
@@ -421,28 +628,29 @@ def main():
             print(
                 f"| {meta['roi']} | {meta['fit']} | {md_escape(r.get('Company'))} | "
                 f"{md_escape(r.get('Role_Title'))} | {md_escape(r.get('Work_Mode'))} | "
-                f"{md_escape(meta['comp_label'])} | `02_Company_Research/{meta['folder_name']}/` | "
+                f"{md_escape(meta['comp_label'])} | `{research_rel}/{meta['folder_name']}/` | "
                 f"[Apply]({r.get('Apply_URL', '')}) |"
             )
     print()
 
     print("### C. Next Recommended Targets (No Kit Yet)")
-    print("**Blast Lane (Top 3 — Submit with Master PDF, No Dossier)**")
+    print(f"**Blast Lane (Top {daily_blast_target} — Submit with Master PDF, No Dossier)**")
     if not blast_picks:
         print("None.")
     else:
         print("| ROI | Fit | Company | Role | Work Mode | Comp | Master PDF | Link |")
         print("| :---: | :---: | :--- | :--- | :--- | :--- | :--- | :--- |")
         for meta, r in blast_picks:
+            mpdf = master_pdf_for(r, config=config, file_prefix=file_prefix)
             print(
                 f"| {meta['roi']} | {meta['fit']} | {md_escape(r.get('Company'))} | "
                 f"{md_escape(r.get('Role_Title'))} | {md_escape(r.get('Work_Mode'))} | "
-                f"{md_escape(meta['comp_label'])} | `{master_pdf_for(r)}` | "
+                f"{md_escape(meta['comp_label'])} | `{mpdf}` | "
                 f"[Apply]({r.get('Apply_URL', '')}) |"
             )
     print()
 
-    print("**Sniper Lane (Top 5 — Custom Kit Queue)**")
+    print(f"**Sniper Lane (Top {daily_sniper_target} — Custom Kit Queue)**")
     if not sniper_picks:
         print("None.")
     else:
@@ -491,11 +699,14 @@ def main():
     else:
         print(
             f"_Inbox Monitoring: {len(applied_rows)} Applied leads are passively monitored "
-            f"via `your-email@example.com` (pass `--include-followups` to list overdue dates)._"
+            f"via `{sender_email}` (pass `--include-followups` to list overdue dates)._"
         )
 
     if args.write_handoff:
-        print(f"\n_Handoff written: `02_Company_Research/_daily_sniper_queue.json` ({len(sniper_picks)} sniper picks, {len(blast_picks)} blast companies)._")
+        print(
+            f"\n_Handoff written: `{research_rel}/_daily_sniper_queue.json` "
+            f"({len(sniper_picks)} sniper picks, {len(blast_picks)} blast companies)._"
+        )
 
 
 if __name__ == "__main__":

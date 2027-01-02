@@ -1,48 +1,54 @@
-# job-search-agent-toolkit
+# job-search-agent-toolkit (`job-search-os` v2.0.0)
 
-An agentic job-search and application toolkit designed for high-velocity sales and technical GTM candidates. Combines a deterministic **0–100 ROI pipeline scorer**, a **voice-audited single-column ATS resume renderer** (0-table `.docx` + 1-page `pypdf`-verified PDF), reusable agent **skills**, and chained daily **cron automations** with strict human-in-the-loop guardrails.
+A unified, zero-PII Antigravity plugin and CLI toolkit for running an end-to-end, AI-assisted job search. Combines config-driven onboarding, a deterministic **0–100 ROI pipeline scorer** (with Commercial AI, CX/Tech Support, and Debt/Financial Closing lane support), a **voice-audited single-column ATS resume & cover letter renderer**, unified voice/length linting, dual-synced Google Sheets/Excel tracking, interview prep, and a deterministic offer & commute calculator.
 
-> **Research, score, and draft only.** This toolkit never creates accounts, submits applications, or sends outreach emails automatically.
+> **Research, score, and draft only.** This toolkit never creates ATS accounts, submits applications, or sends outreach emails automatically.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    A["8:15 AM Job Sweep<br/>(Gmail Sync + ATS API Verify)"] --> B["score_pipeline.py<br/>(0-100 ROI Scorer)"]
-    B --> C["Full Sprint Board<br/>(Active, Ready, Blast, Sniper, Backlog)"]
-    B --> D["_daily_sniper_queue.json<br/>(Local Handoff Contract)"]
-    D --> E["8:35 AM Sniper Kit Builder<br/>(Fresh Session, Up to 5 Kits/Day)"]
-    E --> F["build_resume.py<br/>(Voice Audit + 0-Table DOCX + 1p PDF)"]
-    F --> G["8:45 AM Human Sprint<br/>(Review, Submit & Send Outreach)"]
+    A["Intake / Config<br/>(job_os.config.json)"] --> B["Pipeline Sprint<br/>(sync_pipeline.py + score_pipeline.py)"]
+    B --> C["Sprint Board +<br/>_daily_sniper_queue.json"]
+    C --> D["Job Application Kit<br/>(build_resume.py + build_cover_letter.py)"]
+    D --> E["Outreach & Interview Prep<br/>(voice_audit.py)"]
+    E --> F["Offer Comp Model<br/>(compare_offers.py)"]
 ```
 
-## Key Features
+## What's Included
 
-- **Deterministic 0–100 ROI Pipeline Scorer (`scripts/score_pipeline.py`):**
-  - Scores every unapplied role across Fit (`0–40`), Comp Upside (`0–25`), Freshness (`0–20`), Work Mode (`0–10`), and Domain/Hook bonus (`0–5`).
-  - Separates **Blast Lane** (fast Master PDF submission, including Debt/Financial Closing roles) from **Sniper Lane** (fresh `<=14d`, high-signal AI/NYC/high-OTE roles worth custom tailoring).
-  - Tags stale roles cleanly (`Verify Live -> Blast`, `Verify Live -> Sniper?`, or `Skip / Archive (Fit 3)`) with **zero truncation** on the remaining backlog.
-  - Emits `_daily_sniper_queue.json` to hand off exact Sniper picks to a downstream kit-builder automation.
-- **Voice-Audited Single-Column ATS Resume Builder (`scripts/build_resume.py`):**
-  - Deep-merges compact `resume_override.json` patches (by role `id` or index) onto a canonical base profile JSON.
-  - Outputs a **linear single-column OOXML `.docx` with zero `<w:tbl>` layout tables** and a matching **Headless Chrome PDF**.
-  - Enforces a built-in **Strict Voice Audit** (`audit_voice`) blocking em-dashes, AI contrast templates, and banned buzzwords unless `--allow-voice-warnings` is explicitly passed.
-  - Automatically retries once with a compact CSS density tier if content overflows 1 page, then verifies **`pages == 1` and `>= 500` extracted characters via `pypdf`**.
-  - Includes transparent local fallback if cloud-synced profile stubs are marked `dataless` (macOS FileProvider) or missing.
-- **Reusable Agent Skills (`skills/`):**
-  - `job-application-kit/SKILL.md`: Live ATS verification, max-4-search hiring-manager discovery, grounded dossier creation, tailored resume generation, and final voice audit.
-  - `pipeline-sprint/SKILL.md`: Full-pipeline reconciliation, ROI scoring, and untruncated sprint board generation.
-  - `interview-prep/SKILL.md`: Stage-specific interview prep (`Recruiter Screen`, `Hiring Manager`, `Mock Discovery / Demo`, `Final`) with hydration-safe dossier loading and `scripts/check_voice.py` verification.
-  - `outreach-followup/SKILL.md`: Draft-only cold hiring-manager outreach, post-interview thank-you notes, and targeted follow-up bumps gated by `scripts/audit_outreach.py`.
-  - `offer-comp-model/SKILL.md`: Apples-to-apples Year-1 cash, commute cost/time, equity realism, and red-flag modeling via `scripts/compare_offers.py` with voice-audited counter-offer scripts.
-- **Chained Cron Automation Examples (`automations/`):**
-  - Sanitized sidecar configs demonstrating the 8:15 AM -> 8:35 AM handoff pattern with scoped, non-wildcard `agent_permissions`.
+### Skills (`skills/`)
+- **`job-os-intake`** — 5-phase guided onboarding wizard for workspace config, master resume profiles, voice & workplace calibration, cloud/mailbox setup, and smoke testing.
+- **`job-application-kit`** — Live ATS posting verification, named hiring-manager discovery, grounded dossier creation, tailored 1-page ATS resume & cover letter generation, and draft outreach.
+- **`pipeline-sprint`** — Lane-filtered role discovery, exclusion filtering, deterministic 0–100 ROI scoring (`score_pipeline.py`), daily Sniper vs. Blast queue generation, and Google Sheets/Excel dual sync (`sync_pipeline.py`).
+- **`interview-prep`** — Grounded, voice-audited interview prep packs mapped to master profile facts and optional workplace assessments.
+- **`outreach-followup`** — Voice- and length-audited cold emails (`--max-words 100`), follow-ups (`--max-words 75`), and LinkedIn notes (`--max-chars 250`) routed to your configured mailbox provider (`gmail`, `outlook`, `imap_smtp`, or `draft_files_only`).
+- **`offer-comp-model`** — Deterministic side-by-side offer, equity, commute, and net Year-1 comparison (`compare_offers.py`) plus voice-audited negotiation scripts.
+
+### Scripts (`scripts/`)
+- **`init_workspace.py`** — Non-destructive workspace scaffolder generating directories, starter voice templates, and `job_os.config.json`.
+- **`sync_pipeline.py`** — Stdlib-only dual-sync tool keeping local `00_Master_Job_Pipeline.xlsx` and Google Sheets in sync (`status`, `pull`, `push`, `sync`, `--dry-run`).
+- **`score_pipeline.py`** — Config-driven 0–100 ROI scorer with Commercial AI, CX/Tech Support (no 1.8x OTE inflation on base-only roles), and Debt/Financial Closing routing plus enriched `_daily_sniper_queue.json` handoff.
+- **`voice_audit.py`** — Unified anti-AI & voice linter (CLI + importable module) supporting `.json`, `.md`, `.txt`, `--text`, stdin (`-`), `--max-words`, and `--max-chars`.
+- **`build_resume.py`** — Config-driven, cross-platform 1-page ATS `.docx` (0-table single-column default) & Headless Chrome `.pdf` renderer with `voice_audit.py` gating and `pypdf` verification.
+- **`build_cover_letter.py`** — Matching 1-page `.docx` & `.pdf` cover letter builder with `voice_audit.py` gating and `pypdf` verification.
+- **`compare_offers.py`** — Deterministic offer compensation, equity (0x illiquid vs 1x vs 2x), and transit-preset commute modeler with optional `--config` (`candidate.location`).
+- **`install_plugin.py`** — Clean plugin payload sync tool (`--dry-run` supported) that excludes `.git/`, `.agents/`, `tests/`, `PLAN.md`, `__pycache__/`, and OS files.
+
+### Templates, Rules & Examples
+- `plugin.json` & `assets/logo.svg` — Antigravity plugin manifest (`v2.0.0`) and icon.
+- `rules/AGENTS.md` — Plugin-level operating guardrails.
+- `templates/` — `job_os.config.schema.json`, `pipeline_schema.json`, `profile.schema.json`, `voice_profile.template.md`, `voice_rules.default.json`.
+- `examples/` — Sanitized sample profile, override, voice profile, and `pipeline_sample.tsv`.
+- `automations/` — Example chained daily cron sidecar templates.
+- `tests/` — Pytest suites covering PII/path hygiene, `voice_audit.py`, `score_pipeline.py`, `compare_offers.py`, and `install_plugin.py`.
 
 ## Quick Start
 
 ### Requirements
-- Python 3.10+ with `pypdf` (`pip install pypdf`)
-- Google Chrome (for headless PDF rendering)
+- Python 3.11+ (stdlib-only for scoring, syncing, voice linting, offer modeling, and plugin installation)
+- Optional for PDF verification in `build_resume.py` / `build_cover_letter.py`: `pypdf` (`pip install pypdf`)
+- Google Chrome / Chromium (for headless PDF rendering)
 
 ### 1. Score the sample pipeline
 ```bash
@@ -59,58 +65,32 @@ python3 scripts/build_resume.py \
   --out-prefix /tmp/alex_rivera_tailored_resume
 ```
 
-Pass `--layout two-column` if you prefer the legacy side-by-side layout, or `--allow-voice-warnings` to bypass strict voice-audit failures during drafting.
+### 3. Audit outreach copy & length limits
+```bash
+python3 scripts/voice_audit.py --file draft_email.md --max-words 100
+printf '%s' "Short note." | python3 scripts/voice_audit.py --file - --max-chars 250
+```
 
-### 3. Compare offers & run the voice-audit gate
+### 4. Compare offers deterministically
 ```bash
 python3 scripts/compare_offers.py \
-  --input examples/offers_sample.json \
-  --out-md /tmp/offer_comparison.md \
-  --home-base "Metro Area"
-
-python3 scripts/audit_outreach.py /tmp/offer_comparison.md
-python3 scripts/check_voice.py /tmp/offer_comparison.md
+  --config path/to/job_os.config.json \
+  --offers offers.json \
+  --out Offer_Comparison.md
 ```
 
-## Repository Structure
-
-```text
-job-search-agent-toolkit/
-├── README.md
-├── LICENSE
-├── .gitignore
-├── scripts/
-│   ├── audit_outreach.py            # Voice-ban & word/char limit gate for outreach drafts
-│   ├── build_resume.py              # Single-column ATS DOCX/PDF builder + voice audit
-│   ├── check_voice.py               # Voice-ban checker for interview prep docs
-│   ├── compare_offers.py            # Year-1 cash, commute, equity & risk calculator
-│   └── score_pipeline.py            # 0-100 ROI pipeline scorer + handoff generator
-├── skills/
-│   ├── interview-prep/
-│   │   └── SKILL.md                 # Stage-specific grounded interview prep runbook
-│   ├── job-application-kit/
-│   │   └── SKILL.md                 # End-to-end dossier & tailored kit runbook
-│   ├── offer-comp-model/
-│   │   └── SKILL.md                 # Offer comparison & negotiation script runbook
-│   ├── outreach-followup/
-│   │   └── SKILL.md                 # Draft-only cold outreach, thank-you & bump runbook
-│   └── pipeline-sprint/
-│       └── SKILL.md                 # Full-pipeline sprint & ROI ranking runbook
-├── automations/
-│   ├── daily-job-sweep.sidecar.example.json
-│   └── daily-sniper-kit-builder.sidecar.example.json
-└── examples/
-    ├── candidate_profile.example.json
-    ├── offers_sample.json
-    ├── resume_override.example.json
-    ├── voice_profile.example.md
-    └── pipeline_sample.tsv
+### 5. Install or sync the plugin payload
+```bash
+python3 -B scripts/install_plugin.py --dry-run
+python3 -B scripts/install_plugin.py
 ```
 
-## Customizing for Your Search
-1. Copy `examples/candidate_profile.example.json` and `examples/voice_profile.example.md` into your private workspace (keep personal contact details and real dossiers out of public Git).
-2. Configure your spreadsheet/ATS constants inside the automation templates in `automations/`.
-3. Review every generated dossier, resume, and `[Inferred Pattern]` email before submitting or sending.
+## Validation & Tests
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 pytest -q
+agy plugin validate --json .
+```
 
 ## License
 MIT License. See [LICENSE](LICENSE).

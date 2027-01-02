@@ -1,54 +1,39 @@
 [
   {
     "company": "RemoteCo",
-    "role": "SMB/Commercial AE",
-    "base": 100000,
+    "role_title": "SMB/Commercial AE",
+    "base_salary": 100000,
     "ote": 160000,
-    "ramp_months": 3,
-    "draw_type": "non-recoverable",
-    "draw_pct": 1.0,
-    "signing_bonus": 0,
-    "accelerator_rate": 1.5,
-    "commission_capped": false,
-    "clawback_days": 90,
+    "sign_on_bonus": 0,
+    "ramp_guarantee": 15000,
     "work_mode": "Remote",
+    "transit_preset": "remote",
     "office_days_per_week": 0,
-    "commute_mode": "none",
-    "equity": {
-      "type": "ISOs",
-      "nominal_total": 40000,
-      "vest_years": 4,
-      "cliff_months": 12,
-      "strike_tax_notes": "4-yr vest, 1-yr cliff; verify 409A strike and 90-day post-term window."
-    },
-    "benefits_notes": "3% 401(k) match, WFH stipend, medical/dental",
-    "avg_rep_attainment_pct": 88,
-    "inbound_pct": 45
+    "equity_total_value": 40000,
+    "vesting_years": 4,
+    "is_public": false,
+    "benefits_annual_value": 3000,
+    "red_flags": [
+      "Verify 409A strike price and 90-day post-termination exercise window."
+    ]
   },
   {
     "company": "HybridCo",
-    "role": "Commercial AE",
-    "base": 110000,
+    "role_title": "Commercial AE",
+    "base_salary": 110000,
     "ote": 190000,
-    "ramp_months": 3,
-    "draw_type": "recoverable",
-    "draw_pct": 1.0,
-    "signing_bonus": 0,
-    "accelerator_rate": 1.5,
-    "commission_capped": false,
-    "clawback_days": 90,
+    "sign_on_bonus": 0,
+    "ramp_guarantee": 0,
     "work_mode": "Hybrid",
+    "transit_preset": "nj_transit_bus",
     "office_days_per_week": 3,
-    "commute_mode": "bus",
-    "equity": {
-      "type": "ISOs",
-      "nominal_total": 60000,
-      "vest_years": 4,
-      "cliff_months": 12,
-      "strike_tax_notes": "4-yr vest, 1-yr cliff; verify preferred price and liquidity timeline."
-    },
-    "benefits_notes": "4% 401(k) match, commuter benefit, medical/dental",
-    "avg_rep_attainment_pct": 76,
-    "inbound_pct": 30
+    "equity_total_value": 60000,
+    "vesting_years": 4,
+    "is_public": false,
+    "benefits_annual_value": 4400,
+    "red_flags": [
+      "Confirm whether the 3-month ramp draw is recoverable.",
+      "Verify average rep attainment (76% reported) and preferred valuation."
+    ]
   }
 ]

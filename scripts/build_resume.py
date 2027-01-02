@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Data-driven 1-page resume renderer.
-Builds <prefix>.docx (standards-compliant OOXML) and <prefix>.pdf via Chrome headless
-from a JSON master profile plus an optional JSON override.
+Config-driven, cross-platform 1-page resume renderer for Job Search OS.
+
+Builds <prefix>.docx (standards-compliant OOXML) and <prefix>.pdf via headless
+Chrome/Chromium from a JSON master profile plus an optional JSON override.
 Defaults to a single-column ATS layout (zero <w:tbl> layout tables in DOCX),
-runs a built-in strict voice audit, falls back to always-local profiles when
-cloud-synced FileProvider stubs are dataless/missing, auto-retries compact CSS if a PDF
-overflows 1 page, and verifies 1 page + >= 500 extracted chars via pypdf.
+runs the unified voice_audit.py check, auto-detects Chrome across macOS/Linux/Windows,
+auto-retries compact CSS if a PDF overflows 1 page, and verifies 1 page + >= 500
+extracted characters via pypdf.
 """
 
 import argparse
@@ -14,125 +15,107 @@ import copy
 import html
 import json
 import os
-import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from xml.sax.saxutils import escape
 
-WORKSPACE = os.environ.get("JOB_TOOLKIT_WORKSPACE", os.getcwd())
-SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LOCAL_PROFILES_DIR = os.path.join(SKILL_DIR, "profiles")
-DEFAULT_PROFILE = "examples/candidate_profile.example.json"
-DEFAULT_OUT_PREFIX = "out/Candidate_Resume"
-SCRATCH_DIR = "/tmp/build_resume_scratch"
-CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-CHROME_PROFILE_DIR = "/tmp/chrome_pdf_profile"
-PYPDF_FALLBACK_PYTHON = os.environ.get("PYPDF_PYTHON", "python3")
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
 
+import voice_audit  # noqa: E402
+
+# Default visual styling (overridden via job_os.config.json -> rendering)
+DEFAULT_COLORS = {
+    "text": "111827",
+    "dark": "1F2937",
+    "accent": "0F4C5C",
+    "muted": "4B5563",
+    "rule": "CBD5E1",
+}
+DEFAULT_FONT = "Arial"
 SF_DATALESS = 0x40000000
-LOCAL_FALLBACK_MAP = {}
-
-# Colors (canonical Dec 28 palette)
-C_TEXT = "111827"
-C_DARK = "1F2937"
-C_TEAL = "0F4C5C"
-C_MUTED = "4B5563"
-C_RULE = "CBD5E1"
-
-FONT = "Arial"
-
-# Strict Voice Audit rules (synced with voice_profile.md)
-BANNED_TERMS = [
-    "resonates most",
-    "high-stakes",
-    "seamlessly",
-    "landscape",
-    "delve",
-    "elevate",
-    "spearheaded",
-    "synergy",
-    "synergies",
-    "guarded inquiry",
-    "smoothest closes",
-    "thrive in fast-paced environments",
-    "leveraging",
-    "results-driven",
-    "dynamic",
-]
-
-CONTRAST_PATTERNS = [
-    (r"\bit wasn['\u2019]t just\b", "AI contrast template: 'it wasn't just'"),
-    (r"\brather than\b", "AI contrast template: 'rather than'"),
-    (r"\binstead of\b", "AI contrast template: 'instead of'"),
-    (r"\bmore than just\b", "AI contrast template: 'more than just'"),
-]
-
-SKIP_AUDIT_KEYS = {"url", "link_url"}
 
 
 # ---------------------------------------------------------------------------
-# Voice Audit
+# Config, Chrome & Python Discovery
 # ---------------------------------------------------------------------------
-def _iter_audit_strings(obj, path="$"):
-    if isinstance(obj, str):
-        yield path, obj
-    elif isinstance(obj, dict):
-        for k, v in obj.items():
-            if k in SKIP_AUDIT_KEYS:
-                continue
-            yield from _iter_audit_strings(v, f"{path}.{k}")
-    elif isinstance(obj, list):
-        for idx, item in enumerate(obj):
-            yield from _iter_audit_strings(item, f"{path}[{idx}]")
+def discover_config(config_arg=None, workspace_arg=None):
+    """Locate and load job_os.config.json, returning (config_dict, workspace_root)."""
+    cfg_path = None
+    if config_arg:
+        cfg_path = os.path.abspath(config_arg)
+    elif workspace_arg:
+        cand = os.path.join(os.path.abspath(workspace_arg), "job_os.config.json")
+        if os.path.isfile(cand):
+            cfg_path = cand
+    else:
+        cand = os.path.join(os.getcwd(), "job_os.config.json")
+        if os.path.isfile(cand):
+            cfg_path = cand
+
+    if cfg_path and os.path.isfile(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        ws_root = cfg.get("workspace_root") or os.path.dirname(cfg_path)
+        return cfg, os.path.abspath(ws_root), cfg_path
+
+    ws_root = os.path.abspath(workspace_arg) if workspace_arg else os.getcwd()
+    return {}, ws_root, None
 
 
-def find_voice_violations(data):
-    """Return a list of (json_path, rule_description, snippet) tuples."""
-    violations = []
-    for path, text in _iter_audit_strings(data):
-        if "\u2014" in text or "&mdash;" in text:
-            violations.append((path, "em-dash prohibited", text[:120]))
-        if " \u2013 " in text or "&ndash;" in text:
-            violations.append((path, "en-dash sentence break prohibited", text[:120]))
-        low = text.lower()
-        for term in BANNED_TERMS:
-            if re.search(r"\b" + re.escape(term) + r"\b", low):
-                violations.append((path, f"banned term '{term}'", text[:120]))
-        for pat, desc in CONTRAST_PATTERNS:
-            if re.search(pat, low):
-                violations.append((path, desc, text[:120]))
-    return violations
+def normalize_hex(color_str, fallback):
+    if not color_str:
+        return fallback
+    cleaned = color_str.strip().lstrip("#")
+    if len(cleaned) == 6:
+        try:
+            int(cleaned, 16)
+            return cleaned.upper()
+        except ValueError:
+            pass
+    return fallback
 
 
-def audit_voice(data, allow_warnings=False):
-    """Run strict voice audit on merged resume data."""
-    violations = find_voice_violations(data)
-    if not violations:
-        print("Voice Audit: PASS")
-        return
+def find_chrome_bin(override=None):
+    """Cross-platform discovery for Chrome/Chromium/Edge/Brave binary."""
+    candidates = []
+    if override:
+        candidates.append(override)
+    env_bin = os.environ.get("CHROME_BIN")
+    if env_bin:
+        candidates.append(env_bin)
 
-    print(f"Voice Audit: FAIL ({len(violations)} violation(s)):", file=sys.stderr)
-    for path, rule, snippet in violations:
-        print(f"  - {path}: {rule} | {snippet!r}", file=sys.stderr)
+    # macOS
+    candidates.extend([
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ])
 
-    if allow_warnings:
-        print("Voice Audit: continuing due to --allow-voice-warnings", file=sys.stderr)
-        return
+    # PATH binaries (Linux / macOS / Windows)
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome", "msedge"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
 
-    raise ValueError(f"Voice Audit failed with {len(violations)} violation(s). Fix copy or pass --allow-voice-warnings.")
+    # Windows standard install paths
+    for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        base = os.environ.get(env_key)
+        if base:
+            candidates.extend([
+                os.path.join(base, "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe"),
+            ])
 
-
-# ---------------------------------------------------------------------------
-# Profile Loading, Local Fallback & Deep Merge
-# ---------------------------------------------------------------------------
-def resolve_input_path(raw_path):
-    """Resolve an input JSON path: absolute, CWD-relative if present, else WORKSPACE-relative."""
-    if os.path.isabs(raw_path):
-        return raw_path
-    if os.path.exists(raw_path):
-        return os.path.abspath(raw_path)
-    return os.path.join(WORKSPACE, raw_path)
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
 
 
 def _is_dataless(path):
@@ -143,44 +126,48 @@ def _is_dataless(path):
         return True
 
 
-def _resolve_local_fallback(profile_path):
+def resolve_path(raw_path, workspace_root):
+    if os.path.isabs(raw_path):
+        return raw_path
+    if os.path.exists(raw_path):
+        return os.path.abspath(raw_path)
+    return os.path.join(workspace_root, raw_path)
+
+
+def _find_fallback_profile(profile_path, fallback_dir):
+    if not fallback_dir or not os.path.isdir(fallback_dir):
+        return None
     base = os.path.basename(profile_path)
-    mapped = LOCAL_FALLBACK_MAP.get(base, base)
-    candidates = [
-        os.path.join(LOCAL_PROFILES_DIR, mapped),
-        os.path.join(LOCAL_PROFILES_DIR, base),
-    ]
-    for cand in candidates:
-        if os.path.isfile(cand) and not _is_dataless(cand):
-            return cand
+    direct = os.path.join(fallback_dir, base)
+    if os.path.isfile(direct) and not _is_dataless(direct):
+        return direct
     return None
 
 
-def _load_json_with_fallback(raw_path, allow_local_fallback=False):
-    resolved = resolve_input_path(raw_path)
-    if allow_local_fallback and (not os.path.isfile(resolved) or _is_dataless(resolved)):
-        fallback = _resolve_local_fallback(resolved)
-        if fallback:
+def _load_json_with_fallback(raw_path, workspace_root, fallback_dir=None):
+    resolved = resolve_path(raw_path, workspace_root)
+    if fallback_dir and (not os.path.isfile(resolved) or _is_dataless(resolved)):
+        fb = _find_fallback_profile(resolved, fallback_dir)
+        if fb:
             reason = "missing" if not os.path.isfile(resolved) else "dataless/evicted"
-            print(f"[fallback] Workspace profile is {reason}; using local mirror: {fallback}")
-            with open(fallback, "r", encoding="utf-8") as f:
+            print(f"[fallback] Workspace profile is {reason}; using local fallback: {fb}")
+            with open(fb, "r", encoding="utf-8") as f:
                 return json.load(f)
 
     try:
         with open(resolved, "r", encoding="utf-8") as f:
             return json.load(f)
     except OSError as exc:
-        if allow_local_fallback:
-            fallback = _resolve_local_fallback(resolved)
-            if fallback:
-                print(f"[fallback] Could not read {resolved} ({exc}); using local mirror: {fallback}")
-                with open(fallback, "r", encoding="utf-8") as f:
+        if fallback_dir:
+            fb = _find_fallback_profile(resolved, fallback_dir)
+            if fb:
+                print(f"[fallback] Could not read {resolved} ({exc}); using local fallback: {fb}")
+                with open(fb, "r", encoding="utf-8") as f:
                     return json.load(f)
         raise
 
 
 def _find_list_patch_index(items, key):
-    """Resolve a dict patch key against a list by integer index or item 'id'."""
     if isinstance(key, str) and key.isdigit():
         idx = int(key)
         if 0 <= idx < len(items):
@@ -193,12 +180,7 @@ def _find_list_patch_index(items, key):
 
 
 def deep_merge(base, override):
-    """Deep-merge override onto base without mutating inputs.
-    - dict + dict: recursive merge (override value None clears the key).
-    - list + dict: patch items by stringified 0-based index ('0', '1', ...) or dict item 'id';
-                   setting an entry to None deletes that list item.
-    - all other combinations: override replaces base.
-    """
+    """Deep-merge override onto base without mutating inputs."""
     if isinstance(base, dict) and isinstance(override, dict):
         merged = copy.deepcopy(base)
         for key, val in override.items():
@@ -224,11 +206,10 @@ def deep_merge(base, override):
     return copy.deepcopy(override)
 
 
-def load_resume_data(profile_path, override_path=None):
-    """Load base profile JSON (with local fallback) and optionally deep-merge an override JSON."""
-    data = _load_json_with_fallback(profile_path, allow_local_fallback=True)
+def load_resume_data(profile_path, workspace_root, override_path=None, fallback_dir=None):
+    data = _load_json_with_fallback(profile_path, workspace_root, fallback_dir=fallback_dir)
     if override_path:
-        override_data = _load_json_with_fallback(override_path, allow_local_fallback=False)
+        override_data = _load_json_with_fallback(override_path, workspace_root, fallback_dir=None)
         data = deep_merge(data, override_data)
     return data
 
@@ -237,7 +218,6 @@ def load_resume_data(profile_path, override_path=None):
 # Dual-Schema Normalizers
 # ---------------------------------------------------------------------------
 def normalize_contact_items(raw_items):
-    """Normalize contact_items from [{label, url}] or [[label, url]] into (label, url) tuples."""
     items = []
     for entry in raw_items or []:
         if isinstance(entry, dict):
@@ -248,7 +228,6 @@ def normalize_contact_items(raw_items):
 
 
 def normalize_stack_items(raw_items):
-    """Normalize [{label, values}] or [[label, values]] into (label, values) tuples."""
     items = []
     for entry in raw_items or []:
         if isinstance(entry, dict):
@@ -259,7 +238,6 @@ def normalize_stack_items(raw_items):
 
 
 def normalize_skills_rows(data):
-    """Return list of (label, values) supporting new 'skills' or legacy 'core_strengths'+'technical_stack'."""
     if data.get("skills"):
         return normalize_stack_items(data.get("skills"))
     rows = []
@@ -274,7 +252,6 @@ def normalize_skills_rows(data):
 
 
 def normalize_cert_items(raw_items):
-    """Normalize certifications from strings, [{name, meta}], or [[name, meta]] into (name, meta)."""
     items = []
     for entry in raw_items or []:
         if isinstance(entry, str):
@@ -287,7 +264,6 @@ def normalize_cert_items(raw_items):
 
 
 def normalize_earlier_roles(data):
-    """Support either 'earlier_roles' (list) or 'earlier_role' (single dict)."""
     roles = []
     if data.get("earlier_roles"):
         roles.extend(data["earlier_roles"])
@@ -297,11 +273,10 @@ def normalize_earlier_roles(data):
 
 
 def normalize_projects(data):
-    """Support new 'projects.items' list and legacy 'projects.text'."""
     projects = data.get("projects")
     if not projects:
         return None, []
-    heading = projects.get("heading", "AI & Sales Automation Projects")
+    heading = projects.get("heading", "Projects")
     if projects.get("items"):
         return heading, list(projects["items"])
     if projects.get("text"):
@@ -319,10 +294,10 @@ def normalize_projects(data):
 # ---------------------------------------------------------------------------
 # OOXML (.docx) Helpers
 # ---------------------------------------------------------------------------
-def rpr(size_pt, bold=False, italic=False, color=C_TEXT, font=FONT, underline=False):
+def rpr(size_pt, bold=False, italic=False, color=DEFAULT_COLORS["text"], font=DEFAULT_FONT, underline=False):
     sz = int(round(size_pt * 2))
     parts = [
-        f'<w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:cs="{font}"/>',
+        f'<w:rFonts w:ascii="{escape(font)}" w:hAnsi="{escape(font)}" w:cs="{escape(font)}"/>',
         f'<w:color w:val="{color}"/>',
         f'<w:sz w:val="{sz}"/>',
         f'<w:szCs w:val="{sz}"/>',
@@ -336,17 +311,17 @@ def rpr(size_pt, bold=False, italic=False, color=C_TEXT, font=FONT, underline=Fa
     return f"<w:rPr>{''.join(parts)}</w:rPr>"
 
 
-def run(text, size_pt=9.0, bold=False, italic=False, color=C_TEXT, underline=False):
+def run(text, size_pt=9.0, bold=False, italic=False, color=DEFAULT_COLORS["text"], font=DEFAULT_FONT, underline=False):
     return (
-        f'<w:r>{rpr(size_pt, bold=bold, italic=italic, color=color, underline=underline)}'
+        f'<w:r>{rpr(size_pt, bold=bold, italic=italic, color=color, font=font, underline=underline)}'
         f'<w:t xml:space="preserve">{escape(text)}</w:t></w:r>'
     )
 
 
-def hlink(rid, text, size_pt=8.6, bold=False, color=C_MUTED):
+def hlink(rid, text, size_pt=8.6, bold=False, color=DEFAULT_COLORS["muted"], font=DEFAULT_FONT):
     return (
         f'<w:hyperlink r:id="{rid}">'
-        f'<w:r>{rpr(size_pt, bold=bold, color=color)}'
+        f'<w:r>{rpr(size_pt, bold=bold, color=color, font=font)}'
         f'<w:t xml:space="preserve">{escape(text)}</w:t></w:r>'
         f'</w:hyperlink>'
     )
@@ -384,38 +359,7 @@ def para(
     return f"<w:p><w:pPr>{''.join(ppr)}</w:pPr>{runs_xml}</w:p>"
 
 
-def section_heading_docx(title, space_before=8, size_pt=9.0, space_after=4.0):
-    bdr = f'<w:bottom w:val="single" w:sz="6" w:space="2" w:color="{C_RULE}"/>'
-    return para(
-        run(title.upper(), size_pt=size_pt, bold=True, color=C_TEAL),
-        space_before=space_before,
-        space_after=space_after,
-        line_twips=216,
-        borders_xml=bdr,
-        keep_next=True,
-    )
-
-
-def bullet_para_docx(text_runs_xml, space_after=2.4, size_pt=8.75, line_twips=226):
-    indent = '<w:ind w:left="190" w:hanging="130"/>'
-    runs = (
-        run("\u2022", size_pt=size_pt, bold=True, color=C_TEAL)
-        + "<w:r><w:tab/></w:r>"
-        + text_runs_xml
-    )
-    tabs = '<w:tab w:val="left" w:pos="190"/>'
-    return para(
-        runs,
-        space_before=0,
-        space_after=space_after,
-        line_twips=line_twips,
-        indent_xml=indent,
-        tabs_xml=tabs,
-        keep_lines=True,
-    )
-
-
-def _write_docx_zip(out_docx, body_xml, sect_pr, rels):
+def _write_docx_zip(out_docx, body_xml, sect_pr, rels, colors, font):
     document_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
             xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
@@ -425,14 +369,13 @@ def _write_docx_zip(out_docx, body_xml, sect_pr, rels):
   </w:body>
 </w:document>
 """
-
     styles_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:docDefaults>
     <w:rPrDefault>
       <w:rPr>
-        <w:rFonts w:ascii="{FONT}" w:hAnsi="{FONT}" w:cs="{FONT}"/>
-        <w:color w:val="{C_DARK}"/>
+        <w:rFonts w:ascii="{escape(font)}" w:hAnsi="{escape(font)}" w:cs="{escape(font)}"/>
+        <w:color w:val="{colors['dark']}"/>
         <w:sz w:val="18"/>
         <w:szCs w:val="18"/>
       </w:rPr>
@@ -449,7 +392,6 @@ def _write_docx_zip(out_docx, body_xml, sect_pr, rels):
   </w:style>
 </w:styles>
 """
-
     content_types_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -458,13 +400,11 @@ def _write_docx_zip(out_docx, body_xml, sect_pr, rels):
   <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
 </Types>
 """
-
     root_rels_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
 </Relationships>
 """
-
     rel_entries = []
     for rid, rtype, target, mode in rels:
         m = f' TargetMode="{mode}"' if mode else ""
@@ -475,7 +415,6 @@ def _write_docx_zip(out_docx, body_xml, sect_pr, rels):
         + "\n".join(rel_entries)
         + "\n</Relationships>\n"
     )
-
     os.makedirs(os.path.dirname(os.path.abspath(out_docx)), exist_ok=True)
     with zipfile.ZipFile(out_docx, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", content_types_xml)
@@ -485,101 +424,73 @@ def _write_docx_zip(out_docx, body_xml, sect_pr, rels):
         zf.writestr("word/_rels/document.xml.rels", doc_rels_xml)
 
 
-def build_docx_single(data, out_docx):
+def build_docx_single(data, out_docx, colors=None, font=DEFAULT_FONT):
     """Single-column linear ATS OOXML .docx with ZERO <w:tbl> layout tables."""
-    name = data["name"]
-    headline = data["headline"]
-    contact_items = normalize_contact_items(data.get("contact_items"))
-    summary = data.get("summary", "")
-    experience_heading = data.get("experience_heading", "Professional Experience")
-    experience = data.get("experience", [])
-    earlier_roles = normalize_earlier_roles(data)
-    proj_heading, proj_items = normalize_projects(data)
-    skills_heading = data.get("skills_heading", "Skills")
-    skills_rows = normalize_skills_rows(data)
-    availability = data.get("availability")
-    certifications_heading = data.get("certifications_heading", "Certifications")
-    certifications = normalize_cert_items(data.get("certifications"))
-    education_heading = data.get("education_heading", "Education")
-    education = data.get("education")
+    c = colors or DEFAULT_COLORS
+    c_text, c_dark, c_acc, c_mut, c_rule = c["text"], c["dark"], c["accent"], c["muted"], c["rule"]
 
-    rels = [
-        ("rId1", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles", "styles.xml", None),
-    ]
+    def _sec(title, space_before=8, size_pt=9.0, space_after=4.0):
+        bdr = f'<w:bottom w:val="single" w:sz="6" w:space="2" w:color="{c_rule}"/>'
+        return para(
+            run(title.upper(), size_pt=size_pt, bold=True, color=c_acc, font=font),
+            space_before=space_before,
+            space_after=space_after,
+            line_twips=216,
+            borders_xml=bdr,
+            keep_next=True,
+        )
+
+    def _bul(text_runs_xml, space_after=2.4, size_pt=8.75, line_twips=226):
+        indent = '<w:ind w:left="190" w:hanging="130"/>'
+        runs = (
+            run("\u2022", size_pt=size_pt, bold=True, color=c_acc, font=font)
+            + "<w:r><w:tab/></w:r>"
+            + text_runs_xml
+        )
+        tabs = '<w:tab w:val="left" w:pos="190"/>'
+        return para(runs, space_after=space_after, line_twips=line_twips, indent_xml=indent, tabs_xml=tabs, keep_lines=True)
+
+    rels = [("rId1", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles", "styles.xml", None)]
     url_to_rid = {}
 
     def get_link_rid(url):
         if url not in url_to_rid:
             rid = f"rId{len(rels) + 1}"
             url_to_rid[url] = rid
-            rels.append(
-                (
-                    rid,
-                    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
-                    url,
-                    "External",
-                )
-            )
+            rels.append((rid, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", url, "External"))
         return url_to_rid[url]
 
-    # US Letter 8.5 x 11 in -> 12240 x 15840 twips
-    # Margins: top/bottom 0.36 in (518 twips), left/right 0.48 in (691 twips)
-    # Usable width = 12240 - 1382 = 10858 twips
-    CONTENT_W = 10858
-    tab_right = f'<w:tab w:val="right" w:pos="{CONTENT_W}"/>'
+    contact_items = normalize_contact_items(data.get("contact_items"))
+    earlier_roles = normalize_earlier_roles(data)
+    proj_heading, proj_items = normalize_projects(data)
+    skills_rows = normalize_skills_rows(data)
+    certifications = normalize_cert_items(data.get("certifications"))
+    availability = data.get("availability")
+    education = data.get("education")
 
-    body_parts = []
+    tab_right = '<w:tab w:val="right" w:pos="10858"/>'
+    body_parts = [
+        para(run(data["name"], size_pt=19.5, bold=True, color=c_text, font=font), space_after=1.5, line_twips=420, keep_next=True),
+        para(run(data["headline"], size_pt=9.9, bold=True, color=c_acc, font=font), space_after=2.0, line_twips=238, keep_next=True),
+    ]
 
-    # 1. Name
-    body_parts.append(
-        para(
-            run(name, size_pt=19.5, bold=True, color=C_TEXT),
-            space_before=0,
-            space_after=1.5,
-            line_twips=420,
-            keep_next=True,
-        )
-    )
-
-    # 2. Headline
-    body_parts.append(
-        para(
-            run(headline, size_pt=9.9, bold=True, color=C_TEAL),
-            space_before=0,
-            space_after=2.0,
-            line_twips=238,
-            keep_next=True,
-        )
-    )
-
-    # 3. Contact bar with bottom teal border
     contact_runs = []
     for idx, (label, url) in enumerate(contact_items):
         if idx > 0:
-            contact_runs.append(run("  \u00b7  ", size_pt=8.6, color=C_MUTED))
-        if url:
-            contact_runs.append(hlink(get_link_rid(url), label, size_pt=8.6, color=C_MUTED))
-        else:
-            contact_runs.append(run(label, size_pt=8.6, color=C_MUTED))
-
-    header_bdr = f'<w:bottom w:val="single" w:sz="14" w:space="4" w:color="{C_TEAL}"/>'
-    body_parts.append(
-        para(
-            "".join(contact_runs),
-            space_before=0,
-            space_after=8.0,
-            line_twips=212,
-            borders_xml=header_bdr,
-            keep_next=True,
+            contact_runs.append(run("  \u00b7  ", size_pt=8.6, color=c_mut, font=font))
+        contact_runs.append(
+            hlink(get_link_rid(url), label, size_pt=8.6, color=c_mut, font=font)
+            if url
+            else run(label, size_pt=8.6, color=c_mut, font=font)
         )
-    )
+    header_bdr = f'<w:bottom w:val="single" w:sz="14" w:space="4" w:color="{c_acc}"/>'
+    body_parts.append(para("".join(contact_runs), space_after=8.0, line_twips=212, borders_xml=header_bdr, keep_next=True))
 
-    # 4. Summary with left teal accent bar
-    if summary:
-        summary_bdr = f'<w:left w:val="single" w:sz="20" w:space="8" w:color="{C_TEAL}"/>'
+    if data.get("summary"):
+        summary_bdr = f'<w:left w:val="single" w:sz="20" w:space="8" w:color="{c_acc}"/>'
         body_parts.append(
             para(
-                run(summary, size_pt=8.85, color=C_DARK),
+                run(data["summary"], size_pt=8.85, color=c_dark, font=font),
                 space_before=1.5,
                 space_after=8.5,
                 line_twips=232,
@@ -589,143 +500,78 @@ def build_docx_single(data, out_docx):
             )
         )
 
-    # 5. Professional Experience
-    body_parts.append(section_heading_docx(experience_heading, space_before=0, size_pt=9.0, space_after=4.5))
-    for i, role in enumerate(experience):
+    body_parts.append(_sec(data.get("experience_heading", "Professional Experience"), space_before=0, space_after=4.5))
+    for i, role in enumerate(data.get("experience", [])):
         sb = 0 if i == 0 else 6.0
         title_runs = (
-            run(role["title"], size_pt=9.35, bold=True, color=C_TEXT)
+            run(role["title"], size_pt=9.35, bold=True, color=c_text, font=font)
             + "<w:r><w:tab/></w:r>"
-            + run(role["dates"], size_pt=8.55, bold=True, color=C_TEAL)
+            + run(role["dates"], size_pt=8.55, bold=True, color=c_acc, font=font)
         )
-        body_parts.append(
-            para(
-                title_runs,
-                space_before=sb,
-                space_after=0.8,
-                line_twips=226,
-                tabs_xml=tab_right,
-                keep_next=True,
-            )
-        )
-        body_parts.append(
-            para(
-                run(role["company"], size_pt=8.65, bold=True, color=C_MUTED),
-                space_before=0,
-                space_after=2.0,
-                line_twips=208,
-                keep_next=True,
-            )
-        )
+        body_parts.append(para(title_runs, space_before=sb, space_after=0.8, line_twips=226, tabs_xml=tab_right, keep_next=True))
+        body_parts.append(para(run(role["company"], size_pt=8.65, bold=True, color=c_mut, font=font), space_after=2.0, line_twips=208, keep_next=True))
         bullets = role.get("bullets", [])
         for j, b in enumerate(bullets):
-            sa = 2.2 if j < len(bullets) - 1 else 2.5
-            body_parts.append(bullet_para_docx(run(b, size_pt=8.75, color=C_DARK), space_after=sa, size_pt=8.75, line_twips=226))
+            body_parts.append(_bul(run(b, size_pt=8.75, color=c_dark, font=font), space_after=2.2 if j < len(bullets) - 1 else 2.5))
 
-    # Earlier roles (compact single line)
     for idx, er in enumerate(earlier_roles):
         er_runs = (
-            run(f"{er['role']}, ", size_pt=8.55, bold=True, color=C_TEXT)
-            + run(er["company"], size_pt=8.55, color=C_DARK)
-            + run(f" ({er['meta']}): ", size_pt=8.55, color=C_DARK)
-            + run(er["summary"], size_pt=8.55, color=C_DARK)
+            run(f"{er['role']}, ", size_pt=8.55, bold=True, color=c_text, font=font)
+            + run(er["company"], size_pt=8.55, color=c_dark, font=font)
+            + run(f" ({er['meta']}): ", size_pt=8.55, color=c_dark, font=font)
+            + run(er["summary"], size_pt=8.55, color=c_dark, font=font)
         )
         body_parts.append(
-            para(
-                er_runs,
-                space_before=5.0 if idx == 0 else 2.5,
-                space_after=1.5 if idx < len(earlier_roles) - 1 else 4.0,
-                line_twips=220,
-                keep_lines=True,
-            )
+            para(er_runs, space_before=5.0 if idx == 0 else 2.5, space_after=1.5 if idx < len(earlier_roles) - 1 else 4.0, line_twips=220, keep_lines=True)
         )
 
-    # 6. AI & Sales Automation Projects
     if proj_heading and proj_items:
-        body_parts.append(section_heading_docx(proj_heading, space_before=6.0, size_pt=9.0, space_after=4.0))
+        body_parts.append(_sec(proj_heading, space_before=6.0, space_after=4.0))
         for idx, item in enumerate(proj_items):
             p_runs = []
             if item.get("title"):
-                p_runs.append(run(item["title"], size_pt=8.7, bold=True, color=C_TEXT))
-                if item.get("tech"):
-                    p_runs.append(run(f" ({item['tech']}): ", size_pt=8.7, color=C_MUTED))
-                else:
-                    p_runs.append(run(": ", size_pt=8.7, bold=True, color=C_TEXT))
+                p_runs.append(run(item["title"], size_pt=8.7, bold=True, color=c_text, font=font))
+                p_runs.append(run(f" ({item['tech']}): " if item.get("tech") else ": ", size_pt=8.7, color=c_mut, font=font))
             desc = item.get("description", "")
             if item.get("link_url") and item.get("link_text"):
-                desc_clean = desc.rstrip(".")
-                p_runs.append(run(desc_clean + " (", size_pt=8.7, color=C_DARK))
-                p_runs.append(hlink(get_link_rid(item["link_url"]), item["link_text"], size_pt=8.7, color=C_DARK))
-                p_runs.append(run(").", size_pt=8.7, color=C_DARK))
+                p_runs.append(run(desc.rstrip(".") + " (", size_pt=8.7, color=c_dark, font=font))
+                p_runs.append(hlink(get_link_rid(item["link_url"]), item["link_text"], size_pt=8.7, color=c_dark, font=font))
+                p_runs.append(run(").", size_pt=8.7, color=c_dark, font=font))
             else:
-                p_runs.append(run(desc, size_pt=8.7, color=C_DARK))
-            sa = 2.4 if idx < len(proj_items) - 1 else 4.0
-            body_parts.append(bullet_para_docx("".join(p_runs), space_after=sa, size_pt=8.7, line_twips=224))
+                p_runs.append(run(desc, size_pt=8.7, color=c_dark, font=font))
+            body_parts.append(_bul("".join(p_runs), space_after=2.4 if idx < len(proj_items) - 1 else 4.0, size_pt=8.7, line_twips=224))
 
-    # 7. Skills
     if skills_rows:
-        body_parts.append(section_heading_docx(skills_heading, space_before=6.0, size_pt=9.0, space_after=3.5))
+        body_parts.append(_sec(data.get("skills_heading", "Skills"), space_before=6.0, space_after=3.5))
         for idx, (label, vals) in enumerate(skills_rows):
-            sa = 2.4 if idx < len(skills_rows) - 1 else 4.0
             body_parts.append(
                 para(
-                    run(f"{label}: ", size_pt=8.65, bold=True, color=C_TEXT)
-                    + run(vals, size_pt=8.65, color=C_DARK),
-                    space_before=0,
-                    space_after=sa,
+                    run(f"{label}: ", size_pt=8.65, bold=True, color=c_text, font=font) + run(vals, size_pt=8.65, color=c_dark, font=font),
+                    space_after=2.4 if idx < len(skills_rows) - 1 else 4.0,
                     line_twips=224,
                     keep_lines=True,
                 )
             )
 
-    # Optional Availability (legacy override support)
     if availability and (availability.get("headline") or availability.get("detail")):
-        avail_heading = availability.get("heading", "Availability")
-        body_parts.append(section_heading_docx(avail_heading, space_before=6.0, size_pt=9.0, space_after=3.5))
+        body_parts.append(_sec(availability.get("heading", "Availability"), space_before=6.0, space_after=3.5))
         parts = [x for x in (availability.get("headline"), availability.get("detail")) if x]
-        body_parts.append(
-            para(
-                run(" | ".join(parts), size_pt=8.65, color=C_DARK),
-                space_before=0,
-                space_after=4.0,
-                line_twips=222,
-                keep_lines=True,
-            )
-        )
+        body_parts.append(para(run(" | ".join(parts), size_pt=8.65, color=c_dark, font=font), space_after=4.0, line_twips=222, keep_lines=True))
 
-    # 8. Certifications (single-line)
     if certifications:
-        body_parts.append(section_heading_docx(certifications_heading, space_before=6.0, size_pt=9.0, space_after=3.5))
+        body_parts.append(_sec(data.get("certifications_heading", "Certifications"), space_before=6.0, space_after=3.5))
         cert_strs = [f"{cname} ({cmeta})" if cmeta else cname for cname, cmeta in certifications]
-        body_parts.append(
-            para(
-                run(" \u00b7 ".join(cert_strs), size_pt=8.65, color=C_DARK),
-                space_before=0,
-                space_after=4.0,
-                line_twips=222,
-                keep_lines=True,
-            )
-        )
+        body_parts.append(para(run(" \u00b7 ".join(cert_strs), size_pt=8.65, color=c_dark, font=font), space_after=4.0, line_twips=222, keep_lines=True))
 
-    # 9. Education (single-line)
     if education:
-        body_parts.append(section_heading_docx(education_heading, space_before=6.0, size_pt=9.0, space_after=3.5))
-        edu_runs = run(education["school"], size_pt=8.65, bold=True, color=C_TEXT)
+        body_parts.append(_sec(data.get("education_heading", "Education"), space_before=6.0, space_after=3.5))
+        edu_runs = run(education["school"], size_pt=8.65, bold=True, color=c_text, font=font)
         rest_parts = [x for x in (education.get("program"), education.get("meta")) if x]
-        if rest_parts:
-            if len(rest_parts) == 2:
-                edu_runs += run(f" | {rest_parts[0]} ({rest_parts[1]})", size_pt=8.65, color=C_DARK)
-            else:
-                edu_runs += run(f" | {rest_parts[0]}", size_pt=8.65, color=C_DARK)
-        body_parts.append(
-            para(
-                edu_runs,
-                space_before=0,
-                space_after=0,
-                line_twips=222,
-                keep_lines=True,
-            )
-        )
+        if len(rest_parts) == 2:
+            edu_runs += run(f" | {rest_parts[0]} ({rest_parts[1]})", size_pt=8.65, color=c_dark, font=font)
+        elif rest_parts:
+            edu_runs += run(f" | {rest_parts[0]}", size_pt=8.65, color=c_dark, font=font)
+        body_parts.append(para(edu_runs, line_twips=222, keep_lines=True))
 
     sect_pr = """
     <w:sectPr>
@@ -733,152 +579,126 @@ def build_docx_single(data, out_docx):
       <w:pgMar w:top="518" w:right="691" w:bottom="518" w:left="691" w:header="360" w:footer="360" w:gutter="0"/>
     </w:sectPr>
     """
-    _write_docx_zip(out_docx, "".join(body_parts), sect_pr, rels)
+    _write_docx_zip(out_docx, "".join(body_parts), sect_pr, rels, c, font)
     print("Wrote DOCX (single-column, 0 tables):", out_docx)
 
 
-def build_docx_two_column(data, out_docx):
-    """Legacy two-column OOXML .docx retained for backwards compatibility."""
-    name = data["name"]
-    headline = data["headline"]
-    contact_items = normalize_contact_items(data.get("contact_items"))
-    summary = data.get("summary", "")
-    experience_heading = data.get("experience_heading", "Professional Experience")
-    experience = data.get("experience", [])
-    earlier_roles = normalize_earlier_roles(data)
-    proj_heading, proj_items = normalize_projects(data)
-    technical_stack_heading = data.get("technical_stack_heading", "Technical Stack")
-    technical_stack = normalize_stack_items(data.get("technical_stack")) or normalize_stack_items(data.get("skills"))
-    core_strengths_heading = data.get("core_strengths_heading", "Core Strengths")
-    core_strengths = data.get("core_strengths") or []
-    core_strengths_style = data.get("core_strengths_style", "inline")
-    availability = data.get("availability")
-    certifications_heading = data.get("certifications_heading", "Certifications")
-    certifications = normalize_cert_items(data.get("certifications"))
-    education_heading = data.get("education_heading", "Education")
-    education = data.get("education")
+def build_docx_two_column(data, out_docx, colors=None, font=DEFAULT_FONT):
+    """Legacy two-column OOXML .docx."""
+    c = colors or DEFAULT_COLORS
+    c_text, c_dark, c_acc, c_mut, c_rule = c["text"], c["dark"], c["accent"], c["muted"], c["rule"]
 
-    rels = [
-        ("rId1", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles", "styles.xml", None),
-    ]
+    def _sec(title, space_before=8, size_pt=9.3, space_after=4.0):
+        bdr = f'<w:bottom w:val="single" w:sz="6" w:space="2" w:color="{c_rule}"/>'
+        return para(run(title.upper(), size_pt=size_pt, bold=True, color=c_acc, font=font), space_before=space_before, space_after=space_after, line_twips=216, borders_xml=bdr, keep_next=True)
+
+    def _bul(text_runs_xml, space_after=3.0, size_pt=8.9, line_twips=232):
+        indent = '<w:ind w:left="190" w:hanging="130"/>'
+        runs = run("\u2022", size_pt=size_pt, bold=True, color=c_acc, font=font) + "<w:r><w:tab/></w:r>" + text_runs_xml
+        return para(runs, space_after=space_after, line_twips=line_twips, indent_xml=indent, tabs_xml='<w:tab w:val="left" w:pos="190"/>', keep_lines=True)
+
+    rels = [("rId1", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles", "styles.xml", None)]
     url_to_rid = {}
 
     def get_link_rid(url):
         if url not in url_to_rid:
             rid = f"rId{len(rels) + 1}"
             url_to_rid[url] = rid
-            rels.append(
-                (
-                    rid,
-                    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
-                    url,
-                    "External",
-                )
-            )
+            rels.append((rid, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", url, "External"))
         return url_to_rid[url]
 
-    LEFT_W = 7200
-    RIGHT_W = 3600
-    LEFT_TEXT_W = 6960
-    body_parts = []
+    contact_items = normalize_contact_items(data.get("contact_items"))
+    earlier_roles = normalize_earlier_roles(data)
+    proj_heading, proj_items = normalize_projects(data)
+    technical_stack = normalize_stack_items(data.get("technical_stack")) or normalize_stack_items(data.get("skills"))
+    core_strengths = data.get("core_strengths") or []
+    core_strengths_style = data.get("core_strengths_style", "inline")
+    availability = data.get("availability")
+    certifications = normalize_cert_items(data.get("certifications"))
+    education = data.get("education")
 
-    body_parts.append(para(run(name, size_pt=21.0, bold=True, color=C_TEXT), space_after=2, line_twips=460, keep_next=True))
-    body_parts.append(para(run(headline, size_pt=10.5, bold=True, color=C_TEAL), space_after=3.5, line_twips=260, keep_next=True))
-
+    LEFT_W, RIGHT_W, LEFT_TEXT_W = 7200, 3600, 6960
+    body_parts = [
+        para(run(data["name"], size_pt=21.0, bold=True, color=c_text, font=font), space_after=2, line_twips=460, keep_next=True),
+        para(run(data["headline"], size_pt=10.5, bold=True, color=c_acc, font=font), space_after=3.5, line_twips=260, keep_next=True),
+    ]
     contact_runs = []
     for idx, (label, url) in enumerate(contact_items):
         if idx > 0:
-            contact_runs.append(run("  \u00b7  ", size_pt=9.0, color=C_MUTED))
-        if url:
-            contact_runs.append(hlink(get_link_rid(url), label, size_pt=9.0, color=C_MUTED))
-        else:
-            contact_runs.append(run(label, size_pt=9.0, color=C_MUTED))
-    header_bdr = f'<w:bottom w:val="single" w:sz="14" w:space="5" w:color="{C_TEAL}"/>'
-    body_parts.append(para("".join(contact_runs), space_after=8, line_twips=230, borders_xml=header_bdr, keep_next=True))
+            contact_runs.append(run("  \u00b7  ", size_pt=9.0, color=c_mut, font=font))
+        contact_runs.append(hlink(get_link_rid(url), label, size_pt=9.0, color=c_mut, font=font) if url else run(label, size_pt=9.0, color=c_mut, font=font))
+    body_parts.append(para("".join(contact_runs), space_after=8, line_twips=230, borders_xml=f'<w:bottom w:val="single" w:sz="14" w:space="5" w:color="{c_acc}"/>', keep_next=True))
 
-    if summary:
-        summary_bdr = f'<w:left w:val="single" w:sz="16" w:space="8" w:color="{C_TEAL}"/>'
-        body_parts.append(
-            para(run(summary, size_pt=9.2, color=C_DARK), space_before=2, space_after=9, line_twips=248, borders_xml=summary_bdr, indent_xml='<w:ind w:left="115"/>', keep_lines=True)
-        )
+    if data.get("summary"):
+        body_parts.append(para(run(data["summary"], size_pt=9.2, color=c_dark, font=font), space_before=2, space_after=9, line_twips=248, borders_xml=f'<w:left w:val="single" w:sz="16" w:space="8" w:color="{c_acc}"/>', indent_xml='<w:ind w:left="115"/>', keep_lines=True))
 
-    left_xml = [section_heading_docx(experience_heading, space_before=0, size_pt=9.3, space_after=4.5)]
+    left_xml = [_sec(data.get("experience_heading", "Professional Experience"), space_before=0, space_after=4.5)]
     tab_right = f'<w:tab w:val="right" w:pos="{LEFT_TEXT_W}"/>'
-    for i, role in enumerate(experience):
+    for i, role in enumerate(data.get("experience", [])):
         sb = 0 if i == 0 else 7.0
-        title_runs = run(role["title"], size_pt=9.9, bold=True, color=C_TEXT) + "<w:r><w:tab/></w:r>" + run(role["dates"], size_pt=8.9, bold=True, color=C_TEAL)
+        title_runs = run(role["title"], size_pt=9.9, bold=True, color=c_text, font=font) + "<w:r><w:tab/></w:r>" + run(role["dates"], size_pt=8.9, bold=True, color=c_acc, font=font)
         left_xml.append(para(title_runs, space_before=sb, space_after=1.5, line_twips=248, tabs_xml=tab_right, keep_next=True))
-        left_xml.append(para(run(role["company"], size_pt=9.1, bold=True, color=C_MUTED), space_after=3.0, line_twips=225, keep_next=True))
-        for j, b in enumerate(role.get("bullets", [])):
-            sa = 3.0 if j < len(role["bullets"]) - 1 else 3.5
-            left_xml.append(bullet_para_docx(run(b, size_pt=9.1, color=C_DARK), space_after=sa, size_pt=9.1, line_twips=242))
+        left_xml.append(para(run(role["company"], size_pt=9.1, bold=True, color=c_mut, font=font), space_after=3.0, line_twips=225, keep_next=True))
+        bullets = role.get("bullets", [])
+        for j, b in enumerate(bullets):
+            left_xml.append(_bul(run(b, size_pt=9.1, color=c_dark, font=font), space_after=3.0 if j < len(bullets) - 1 else 3.5, size_pt=9.1, line_twips=242))
 
     for idx, er in enumerate(earlier_roles):
         er_runs = (
-            run(f"{er['role']}, ", size_pt=9.1, bold=True, color=C_TEXT)
-            + run(er["company"], size_pt=9.1, bold=True, color=C_MUTED)
-            + run(f" ({er['meta']}): ", size_pt=8.6, color=C_MUTED)
-            + run(er["summary"], size_pt=8.9, color=C_DARK)
+            run(f"{er['role']}, ", size_pt=9.1, bold=True, color=c_text, font=font)
+            + run(er["company"], size_pt=9.1, bold=True, color=c_mut, font=font)
+            + run(f" ({er['meta']}): ", size_pt=8.6, color=c_mut, font=font)
+            + run(er["summary"], size_pt=8.9, color=c_dark, font=font)
         )
         is_last = idx == len(earlier_roles) - 1
         left_xml.append(para(er_runs, space_before=6.5 if idx == 0 else 4.0, space_after=7 if (is_last and proj_items) else (2 if is_last else 3.5), line_twips=236, keep_lines=True))
 
     if proj_heading and proj_items:
-        left_xml.append(section_heading_docx(proj_heading, space_before=5, size_pt=9.3, space_after=4.0))
+        left_xml.append(_sec(proj_heading, space_before=5, space_after=4.0))
         for item in proj_items:
             p_runs = []
             if item.get("title"):
-                p_runs.append(run(item["title"] + (f" ({item['tech']}): " if item.get("tech") else ": "), size_pt=9.0, bold=True, color=C_TEXT))
+                p_runs.append(run(item["title"] + (f" ({item['tech']}): " if item.get("tech") else ": "), size_pt=9.0, bold=True, color=c_text, font=font))
             desc = item.get("description", "")
             if item.get("link_url") and item.get("link_text"):
-                p_runs.append(run(desc.rstrip(".") + " | ", size_pt=9.0, color=C_DARK))
-                p_runs.append(hlink(get_link_rid(item["link_url"]), item["link_text"], size_pt=9.0, bold=True, color=C_TEAL))
-                p_runs.append(run(".", size_pt=9.0, color=C_DARK))
+                p_runs.append(run(desc.rstrip(".") + " | ", size_pt=9.0, color=c_dark, font=font))
+                p_runs.append(hlink(get_link_rid(item["link_url"]), item["link_text"], size_pt=9.0, bold=True, color=c_acc, font=font))
+                p_runs.append(run(".", size_pt=9.0, color=c_dark, font=font))
             else:
-                p_runs.append(run(desc, size_pt=9.0, color=C_DARK))
+                p_runs.append(run(desc, size_pt=9.0, color=c_dark, font=font))
             left_xml.append(para("".join(p_runs), space_before=1, space_after=2.5, line_twips=238, keep_lines=True))
 
     right_xml = []
-
-    def sidebar_sb():
-        return 0 if not right_xml else 5
-
     if technical_stack:
-        right_xml.append(section_heading_docx(technical_stack_heading, space_before=sidebar_sb(), size_pt=9.3, space_after=4.0))
+        right_xml.append(_sec(data.get("technical_stack_heading", "Technical Stack"), space_before=0))
         for idx, (label, vals) in enumerate(technical_stack):
-            sa = 5.5 if idx < len(technical_stack) - 1 else 7.0
-            right_xml.append(para(run(label + ": ", size_pt=9.0, bold=True, color=C_TEXT) + run(vals, size_pt=8.9, color=C_DARK), space_before=1 if idx == 0 else 0, space_after=sa, line_twips=236, keep_lines=True))
-
+            right_xml.append(para(run(label + ": ", size_pt=9.0, bold=True, color=c_text, font=font) + run(vals, size_pt=8.9, color=c_dark, font=font), space_before=1 if idx == 0 else 0, space_after=5.5 if idx < len(technical_stack) - 1 else 7.0, line_twips=236, keep_lines=True))
     if core_strengths:
-        right_xml.append(section_heading_docx(core_strengths_heading, space_before=sidebar_sb(), size_pt=9.3, space_after=4.0))
+        right_xml.append(_sec(data.get("core_strengths_heading", "Core Strengths"), space_before=0 if not right_xml else 5))
         if core_strengths_style == "bullets":
             for idx, item in enumerate(core_strengths):
-                sa = 3.0 if idx < len(core_strengths) - 1 else 7.0
-                right_xml.append(bullet_para_docx(run(item, size_pt=8.9, color=C_DARK), space_after=sa, size_pt=8.9, line_twips=232))
+                right_xml.append(_bul(run(item, size_pt=8.9, color=c_dark, font=font), space_after=3.0 if idx < len(core_strengths) - 1 else 7.0))
         else:
-            right_xml.append(para(run(" \u00b7 ".join(core_strengths), size_pt=8.9, color=C_DARK), space_before=1, space_after=7, line_twips=240, keep_lines=True))
-
+            right_xml.append(para(run(" \u00b7 ".join(core_strengths), size_pt=8.9, color=c_dark, font=font), space_before=1, space_after=7, line_twips=240, keep_lines=True))
     if availability:
-        right_xml.append(section_heading_docx(availability.get("heading", "Availability"), space_before=sidebar_sb(), size_pt=9.3, space_after=4.0))
+        right_xml.append(_sec(availability.get("heading", "Availability"), space_before=0 if not right_xml else 5))
         if availability.get("headline"):
-            right_xml.append(para(run(availability["headline"], size_pt=8.9, bold=True, color=C_TEXT), space_before=1, space_after=2.0 if availability.get("detail") else 7, line_twips=226, keep_next=bool(availability.get("detail"))))
+            right_xml.append(para(run(availability["headline"], size_pt=8.9, bold=True, color=c_text, font=font), space_before=1, space_after=2.0 if availability.get("detail") else 7, line_twips=226, keep_next=bool(availability.get("detail"))))
         if availability.get("detail"):
-            right_xml.append(para(run(availability["detail"], size_pt=8.7, color=C_DARK), space_after=7, line_twips=224, keep_lines=True))
-
+            right_xml.append(para(run(availability["detail"], size_pt=8.7, color=c_dark, font=font), space_after=7, line_twips=224, keep_lines=True))
     if certifications:
-        right_xml.append(section_heading_docx(certifications_heading, space_before=sidebar_sb(), size_pt=9.3, space_after=4.0))
+        right_xml.append(_sec(data.get("certifications_heading", "Certifications"), space_before=0 if not right_xml else 5))
         for idx, (cname, cmeta) in enumerate(certifications):
-            right_xml.append(para(run(cname, size_pt=8.9, bold=True, color=C_TEXT), space_before=1 if idx == 0 else 4.5, space_after=0.5 if cmeta else 3.0, line_twips=226, keep_next=bool(cmeta)))
+            right_xml.append(para(run(cname, size_pt=8.9, bold=True, color=c_text, font=font), space_before=1 if idx == 0 else 4.5, space_after=0.5 if cmeta else 3.0, line_twips=226, keep_next=bool(cmeta)))
             if cmeta:
-                right_xml.append(para(run(cmeta, size_pt=8.4, color=C_MUTED), space_after=3.0 if idx < len(certifications) - 1 else 7, line_twips=218, keep_lines=True))
-
+                right_xml.append(para(run(cmeta, size_pt=8.4, color=c_mut, font=font), space_after=3.0 if idx < len(certifications) - 1 else 7, line_twips=218, keep_lines=True))
     if education:
-        right_xml.append(section_heading_docx(education_heading, space_before=sidebar_sb(), size_pt=9.3, space_after=4.0))
-        right_xml.append(para(run(education["school"], size_pt=9.2, bold=True, color=C_TEXT), space_before=1, space_after=1.5, line_twips=230, keep_next=True))
+        right_xml.append(_sec(data.get("education_heading", "Education"), space_before=0 if not right_xml else 5))
+        right_xml.append(para(run(education["school"], size_pt=9.2, bold=True, color=c_text, font=font), space_before=1, space_after=1.5, line_twips=230, keep_next=True))
         if education.get("program"):
-            right_xml.append(para(run(education["program"], size_pt=8.8, color=C_DARK), space_after=1.5, line_twips=222, keep_next=True))
+            right_xml.append(para(run(education["program"], size_pt=8.8, color=c_dark, font=font), space_after=1.5, line_twips=222, keep_next=True))
         if education.get("meta"):
-            right_xml.append(para(run(education["meta"], size_pt=8.4, color=C_MUTED), space_after=0, line_twips=216, keep_lines=True))
+            right_xml.append(para(run(education["meta"], size_pt=8.4, color=c_mut, font=font), line_twips=216, keep_lines=True))
 
     table_xml = f"""
     <w:tbl>
@@ -904,21 +724,22 @@ def build_docx_two_column(data, out_docx):
     </w:tbl>
     """
     body_parts.append(table_xml)
-
     sect_pr = """
     <w:sectPr>
       <w:pgSz w:w="12240" w:h="15840"/>
       <w:pgMar w:top="648" w:right="720" w:bottom="605" w:left="720" w:header="360" w:footer="360" w:gutter="0"/>
     </w:sectPr>
     """
-    _write_docx_zip(out_docx, "".join(body_parts), sect_pr, rels)
+    _write_docx_zip(out_docx, "".join(body_parts), sect_pr, rels, c, font)
     print("Wrote DOCX (two-column):", out_docx)
 
 
 # ---------------------------------------------------------------------------
-# HTML Renderers (Single-Column Default + Legacy Two-Column)
+# HTML Renderers
 # ---------------------------------------------------------------------------
-def build_html_single(data, out_html, compact=False):
+def build_html_single(data, out_html, compact=False, colors=None, font=DEFAULT_FONT):
+    c = colors or DEFAULT_COLORS
+    c_text, c_dark, c_acc, c_mut, c_rule = c["text"], c["dark"], c["accent"], c["muted"], c["rule"]
     name = data["name"]
     headline = data["headline"]
     doc_title = data.get("document_title", f"{name} | Resume")
@@ -947,14 +768,10 @@ def build_html_single(data, out_html, compact=False):
     header_mb = "6pt" if compact else "8.5pt"
     summary_mb = "6.5pt" if compact else "9.5pt"
 
-    contact_html = []
-    for label, url in contact_items:
-        if url:
-            contact_html.append(f'<a href="{html.escape(url)}">{html.escape(label)}</a>')
-        else:
-            contact_html.append(html.escape(label))
-    contact_bar = '<span class="sep">&middot;</span>'.join(contact_html)
-
+    contact_bar = '<span class="sep">&middot;</span>'.join(
+        f'<a href="{html.escape(url)}">{html.escape(label)}</a>' if url else html.escape(label)
+        for label, url in contact_items
+    )
     exp_blocks = []
     for role in experience:
         bullets_html = "".join(f"<li>{html.escape(b)}</li>" for b in role.get("bullets", []))
@@ -969,11 +786,9 @@ def build_html_single(data, out_html, compact=False):
     </div>""")
 
     earlier_html = "".join(
-        f"""
-    <p class="earlier-line"><strong>{html.escape(er['role'])}</strong>, {html.escape(er['company'])} ({html.escape(er['meta'])}): {html.escape(er['summary'])}</p>"""
+        f'\n    <p class="earlier-line"><strong>{html.escape(er["role"])}</strong>, {html.escape(er["company"])} ({html.escape(er["meta"])}): {html.escape(er["summary"])}</p>'
         for er in earlier_roles
     )
-
     projects_section = ""
     if proj_heading and proj_items:
         item_lis = []
@@ -981,75 +796,38 @@ def build_html_single(data, out_html, compact=False):
             parts = []
             if item.get("title"):
                 parts.append(f"<strong>{html.escape(item['title'])}</strong>")
-                if item.get("tech"):
-                    parts.append(f' <span class="tech-tag">({html.escape(item["tech"])}):</span> ')
-                else:
-                    parts.append(": ")
+                parts.append(f' <span class="tech-tag">({html.escape(item["tech"])}):</span> ' if item.get("tech") else ": ")
             desc = item.get("description", "")
             if item.get("link_url") and item.get("link_text"):
-                parts.append(
-                    f'{html.escape(desc.rstrip("."))} '
-                    f'(<a href="{html.escape(item["link_url"])}">{html.escape(item["link_text"])}</a>).'
-                )
+                parts.append(f'{html.escape(desc.rstrip("."))} (<a href="{html.escape(item["link_url"])}">{html.escape(item["link_text"])}</a>).')
             else:
                 parts.append(html.escape(desc))
             item_lis.append(f"<li>{''.join(parts)}</li>")
-        projects_section = f"""
-  <section>
-    <h2>{html.escape(proj_heading)}</h2>
-    <ul class="projects-list">
-      {''.join(item_lis)}
-    </ul>
-  </section>"""
+        projects_section = f'\n  <section>\n    <h2>{html.escape(proj_heading)}</h2>\n    <ul class="projects-list">{"".join(item_lis)}</ul>\n  </section>'
 
     skills_section = ""
     if skills_rows:
-        rows_html = "\n    ".join(
-            f'<div class="row-item"><strong>{html.escape(lbl)}:</strong> {html.escape(vals)}</div>'
-            for lbl, vals in skills_rows
-        )
-        skills_section = f"""
-  <section>
-    <h2>{html.escape(skills_heading)}</h2>
-    {rows_html}
-  </section>"""
+        rows_html = "\n    ".join(f'<div class="row-item"><strong>{html.escape(lbl)}:</strong> {html.escape(vals)}</div>' for lbl, vals in skills_rows)
+        skills_section = f"\n  <section>\n    <h2>{html.escape(skills_heading)}</h2>\n    {rows_html}\n  </section>"
 
     avail_section = ""
     if availability and (availability.get("headline") or availability.get("detail")):
         avail_parts = [x for x in (availability.get("headline"), availability.get("detail")) if x]
-        avail_section = f"""
-  <section>
-    <h2>{html.escape(availability.get('heading', 'Availability'))}</h2>
-    <div class="row-item">{html.escape(' | '.join(avail_parts))}</div>
-  </section>"""
+        avail_section = f"\n  <section>\n    <h2>{html.escape(availability.get('heading', 'Availability'))}</h2>\n    <div class=\"row-item\">{html.escape(' | '.join(avail_parts))}</div>\n  </section>"
 
     certs_section = ""
     if certifications:
-        cert_line = " &middot; ".join(
-            html.escape(f"{n} ({m})" if m else n) for n, m in certifications
-        )
-        certs_section = f"""
-  <section>
-    <h2>{html.escape(certifications_heading)}</h2>
-    <div class="row-item">{cert_line}</div>
-  </section>"""
+        cert_line = " &middot; ".join(html.escape(f"{n} ({m})" if m else n) for n, m in certifications)
+        certs_section = f'\n  <section>\n    <h2>{html.escape(certifications_heading)}</h2>\n    <div class="row-item">{cert_line}</div>\n  </section>'
 
     edu_section = ""
     if education:
         rest_parts = [x for x in (education.get("program"), education.get("meta")) if x]
-        if len(rest_parts) == 2:
-            rest = f" | {html.escape(rest_parts[0])} ({html.escape(rest_parts[1])})"
-        elif rest_parts:
-            rest = f" | {html.escape(rest_parts[0])}"
-        else:
-            rest = ""
-        edu_section = f"""
-  <section>
-    <h2>{html.escape(education_heading)}</h2>
-    <div class="row-item"><strong>{html.escape(education['school'])}</strong>{rest}</div>
-  </section>"""
+        rest = f" | {html.escape(rest_parts[0])} ({html.escape(rest_parts[1])})" if len(rest_parts) == 2 else (f" | {html.escape(rest_parts[0])}" if rest_parts else "")
+        edu_section = f'\n  <section>\n    <h2>{html.escape(education_heading)}</h2>\n    <div class="row-item"><strong>{html.escape(education["school"])}</strong>{rest}</div>\n  </section>'
 
     summary_html = f'<div class="summary">{html.escape(summary)}</div>' if summary else ""
+    font_css = f'"{html.escape(font)}", "Helvetica Neue", Arial, Helvetica, sans-serif'
 
     doc_html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -1058,157 +836,37 @@ def build_html_single(data, out_html, compact=False):
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>{html.escape(doc_title)}</title>
 <style>
-  @page {{
-    size: letter;
-    margin: {page_margin};
-  }}
-  * {{
-    box-sizing: border-box;
-    margin: 0;
-    padding: 0;
-  }}
-  body {{
-    font-family: Arial, "Helvetica Neue", Helvetica, sans-serif;
-    color: #{C_DARK};
-    font-size: {body_fs};
-    line-height: {body_lh};
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
-  }}
-  a {{
-    color: inherit;
-    text-decoration: none;
-  }}
-  header {{
-    border-bottom: 1.75pt solid #{C_TEAL};
-    padding-bottom: 4.5pt;
-    margin-bottom: {header_mb};
-  }}
-  h1 {{
-    font-size: 19.5pt;
-    font-weight: 700;
-    color: #{C_TEXT};
-    line-height: 1.08;
-    letter-spacing: -0.2pt;
-    margin-bottom: 2pt;
-  }}
-  .headline {{
-    font-size: 9.9pt;
-    font-weight: 700;
-    color: #{C_TEAL};
-    margin-bottom: 2pt;
-  }}
-  .contact {{
-    font-size: 8.6pt;
-    color: #{C_MUTED};
-  }}
-  .sep {{
-    margin: 0 4pt;
-    color: #{C_MUTED};
-  }}
-  .summary {{
-    border-left: 2.5pt solid #{C_TEAL};
-    padding: 1.5pt 0 1.5pt 8.5pt;
-    margin-bottom: {summary_mb};
-    font-size: {body_fs};
-    line-height: 1.35;
-    color: #{C_DARK};
-  }}
-  h2 {{
-    font-size: 9pt;
-    font-weight: 700;
-    color: #{C_TEAL};
-    text-transform: uppercase;
-    letter-spacing: 0.45pt;
-    border-bottom: 0.85pt solid #{C_RULE};
-    padding-bottom: 1.5pt;
-    margin-bottom: 5pt;
-  }}
-  section {{
-    margin-bottom: {sec_mb};
-  }}
-  section:last-of-type {{
-    margin-bottom: 0;
-  }}
-  .role {{
-    margin-bottom: {role_mb};
-  }}
-  .role:last-of-type {{
-    margin-bottom: 5.5pt;
-  }}
-  .role-header {{
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 10pt;
-  }}
-  .role-title {{
-    font-size: 9.35pt;
-    font-weight: 700;
-    color: #{C_TEXT};
-  }}
-  .role-dates {{
-    font-size: 8.55pt;
-    font-weight: 700;
-    color: #{C_TEAL};
-    white-space: nowrap;
-  }}
-  .role-company {{
-    font-size: 8.65pt;
-    font-weight: 700;
-    color: #{C_MUTED};
-    margin-top: 0.5pt;
-    margin-bottom: 2pt;
-  }}
-  ul {{
-    list-style-type: disc;
-    padding-left: 13pt;
-    margin: 0;
-  }}
-  li {{
-    font-size: {li_fs};
-    line-height: {li_lh};
-    margin-bottom: {li_mb};
-    padding-left: 1pt;
-  }}
-  li:last-child {{
-    margin-bottom: 0;
-  }}
-  li::marker {{
-    color: #{C_TEAL};
-  }}
-  li strong {{
-    color: #{C_TEXT};
-  }}
-  .earlier-line {{
-    font-size: 8.55pt;
-    line-height: 1.3;
-    margin-top: 5.5pt;
-    color: #{C_DARK};
-  }}
-  .earlier-line strong {{
-    color: #{C_TEXT};
-  }}
-  .projects-list li {{
-    font-size: {li_fs};
-    line-height: {li_lh};
-    margin-bottom: 2.6pt;
-  }}
-  .tech-tag {{
-    color: #{C_MUTED};
-    font-weight: 400;
-  }}
-  .row-item {{
-    font-size: 8.65pt;
-    line-height: 1.32;
-    margin-bottom: 2.6pt;
-  }}
-  .row-item:last-child {{
-    margin-bottom: 0;
-  }}
-  .row-item strong {{
-    color: #{C_TEXT};
-  }}
+  @page {{ size: letter; margin: {page_margin}; }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{ font-family: {font_css}; color: #{c_dark}; font-size: {body_fs}; line-height: {body_lh}; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+  a {{ color: inherit; text-decoration: none; }}
+  header {{ border-bottom: 1.75pt solid #{c_acc}; padding-bottom: 4.5pt; margin-bottom: {header_mb}; }}
+  h1 {{ font-size: 19.5pt; font-weight: 700; color: #{c_text}; line-height: 1.08; letter-spacing: -0.2pt; margin-bottom: 2pt; }}
+  .headline {{ font-size: 9.9pt; font-weight: 700; color: #{c_acc}; margin-bottom: 2pt; }}
+  .contact {{ font-size: 8.6pt; color: #{c_mut}; }}
+  .sep {{ margin: 0 4pt; color: #{c_mut}; }}
+  .summary {{ border-left: 2.5pt solid #{c_acc}; padding: 1.5pt 0 1.5pt 8.5pt; margin-bottom: {summary_mb}; font-size: {body_fs}; line-height: 1.35; color: #{c_dark}; }}
+  h2 {{ font-size: 9pt; font-weight: 700; color: #{c_acc}; text-transform: uppercase; letter-spacing: 0.45pt; border-bottom: 0.85pt solid #{c_rule}; padding-bottom: 1.5pt; margin-bottom: 5pt; }}
+  section {{ margin-bottom: {sec_mb}; }}
+  section:last-of-type {{ margin-bottom: 0; }}
+  .role {{ margin-bottom: {role_mb}; }}
+  .role:last-of-type {{ margin-bottom: 5.5pt; }}
+  .role-header {{ display: flex; justify-content: space-between; align-items: baseline; gap: 10pt; }}
+  .role-title {{ font-size: 9.35pt; font-weight: 700; color: #{c_text}; }}
+  .role-dates {{ font-size: 8.55pt; font-weight: 700; color: #{c_acc}; white-space: nowrap; }}
+  .role-company {{ font-size: 8.65pt; font-weight: 700; color: #{c_mut}; margin-top: 0.5pt; margin-bottom: 2pt; }}
+  ul {{ list-style-type: disc; padding-left: 13pt; margin: 0; }}
+  li {{ font-size: {li_fs}; line-height: {li_lh}; margin-bottom: {li_mb}; padding-left: 1pt; }}
+  li:last-child {{ margin-bottom: 0; }}
+  li::marker {{ color: #{c_acc}; }}
+  li strong {{ color: #{c_text}; }}
+  .earlier-line {{ font-size: 8.55pt; line-height: 1.3; margin-top: 5.5pt; color: #{c_dark}; }}
+  .earlier-line strong {{ color: #{c_text}; }}
+  .projects-list li {{ font-size: {li_fs}; line-height: {li_lh}; margin-bottom: 2.6pt; }}
+  .tech-tag {{ color: #{c_mut}; font-weight: 400; }}
+  .row-item {{ font-size: 8.65pt; line-height: 1.32; margin-bottom: 2.6pt; }}
+  .row-item:last-child {{ margin-bottom: 0; }}
+  .row-item strong {{ color: #{c_text}; }}
 </style>
 </head>
 <body>
@@ -1217,9 +875,7 @@ def build_html_single(data, out_html, compact=False):
     <div class="headline">{html.escape(headline)}</div>
     <div class="contact">{contact_bar}</div>
   </header>
-
   {summary_html}
-
   <section>
     <h2>{html.escape(experience_heading)}</h2>
     {''.join(exp_blocks)}
@@ -1233,13 +889,15 @@ def build_html_single(data, out_html, compact=False):
 </body>
 </html>
 """
-    os.makedirs(SCRATCH_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(out_html)), exist_ok=True)
     with open(out_html, "w", encoding="utf-8") as f:
         f.write(doc_html)
     print(f"Wrote HTML (single-column{', compact' if compact else ''}):", out_html)
 
 
-def build_html_two_column(data, out_html, compact=False):
+def build_html_two_column(data, out_html, compact=False, colors=None, font=DEFAULT_FONT):
+    c = colors or DEFAULT_COLORS
+    c_text, c_dark, c_acc, c_mut, c_rule = c["text"], c["dark"], c["accent"], c["muted"], c["rule"]
     name = data["name"]
     headline = data["headline"]
     doc_title = data.get("document_title", f"{name} | Resume")
@@ -1249,51 +907,30 @@ def build_html_two_column(data, out_html, compact=False):
     experience = data.get("experience", [])
     earlier_roles = normalize_earlier_roles(data)
     proj_heading, proj_items = normalize_projects(data)
-    technical_stack_heading = data.get("technical_stack_heading", "Technical Stack")
     technical_stack = normalize_stack_items(data.get("technical_stack")) or normalize_stack_items(data.get("skills"))
-    core_strengths_heading = data.get("core_strengths_heading", "Core Strengths")
     core_strengths = data.get("core_strengths") or []
     core_strengths_style = data.get("core_strengths_style", "inline")
     availability = data.get("availability")
-    certifications_heading = data.get("certifications_heading", "Certifications")
     certifications = normalize_cert_items(data.get("certifications"))
-    education_heading = data.get("education_heading", "Education")
     education = data.get("education")
 
     page_margin = "0.35in 0.42in 0.34in 0.42in" if compact else "0.45in 0.50in 0.42in 0.50in"
     body_fs = "8.6pt" if compact else "9.15pt"
     body_lh = "1.32" if compact else "1.40"
+    font_css = f'"{html.escape(font)}", "Helvetica Neue", Arial, Helvetica, sans-serif'
 
-    contact_html = [
+    contact_bar = ' <span class="sep">&middot;</span> '.join(
         f'<a href="{html.escape(url)}">{html.escape(label)}</a>' if url else f"<span>{html.escape(label)}</span>"
         for label, url in contact_items
+    )
+    exp_blocks = [
+        f'<div class="role"><div class="role-header"><span class="role-title">{html.escape(r["title"])}</span><span class="role-dates">{html.escape(r["dates"])}</span></div><div class="role-company">{html.escape(r["company"])}</div><ul>{"".join(f"<li>{html.escape(b)}</li>" for b in r.get("bullets", []))}</ul></div>'
+        for r in experience
     ]
-    contact_bar = ' <span class="sep">&middot;</span> '.join(contact_html)
-
-    exp_blocks = []
-    for role in experience:
-        bullets_html = "".join(f"<li>{html.escape(b)}</li>" for b in role.get("bullets", []))
-        exp_blocks.append(f"""
-        <div class="role">
-          <div class="role-header">
-            <span class="role-title">{html.escape(role['title'])}</span>
-            <span class="role-dates">{html.escape(role['dates'])}</span>
-          </div>
-          <div class="role-company">{html.escape(role['company'])}</div>
-          <ul>{bullets_html}</ul>
-        </div>""")
-
     earlier_html = "".join(
-        f"""
-        <p class="earlier-role">
-          <strong>{html.escape(er['role'])},</strong>
-          <span class="earlier-company">{html.escape(er['company'])}</span>
-          <span class="earlier-meta">({html.escape(er['meta'])}):</span>
-          {html.escape(er['summary'])}
-        </p>"""
+        f'<p class="earlier-role"><strong>{html.escape(er["role"])},</strong> <span class="earlier-company">{html.escape(er["company"])}</span> <span class="earlier-meta">({html.escape(er["meta"])}):</span> {html.escape(er["summary"])}</p>'
         for er in earlier_roles
     )
-
     projects_html = ""
     if proj_heading and proj_items:
         p_lines = []
@@ -1301,139 +938,76 @@ def build_html_two_column(data, out_html, compact=False):
             t_prefix = f"<strong>{html.escape(item['title'])}</strong>: " if item.get("title") else ""
             desc = item.get("description", "")
             if item.get("link_url") and item.get("link_text"):
-                p_lines.append(
-                    f'<p class="projects-body">{t_prefix}{html.escape(desc.rstrip("."))} | '
-                    f'<a href="{html.escape(item["link_url"])}">{html.escape(item["link_text"])}</a>.</p>'
-                )
+                p_lines.append(f'<p class="projects-body">{t_prefix}{html.escape(desc.rstrip("."))} | <a href="{html.escape(item["link_url"])}">{html.escape(item["link_text"])}</a>.</p>')
             else:
                 p_lines.append(f'<p class="projects-body">{t_prefix}{html.escape(desc)}</p>')
         projects_html = f'<h2 class="projects-heading">{html.escape(proj_heading)}</h2>' + "".join(p_lines)
 
     right_sections = []
     if technical_stack:
-        stack_items_html = "".join(
-            f'<p class="stack-item"><strong>{html.escape(k)}:</strong> {html.escape(v)}</p>'
-            for k, v in technical_stack
-        )
-        right_sections.append(f"<h2>{html.escape(technical_stack_heading)}</h2>\n      {stack_items_html}")
-
+        stack_html = "".join(f'<p class="stack-item"><strong>{html.escape(k)}:</strong> {html.escape(v)}</p>' for k, v in technical_stack)
+        right_sections.append(f"<h2>{html.escape(data.get('technical_stack_heading', 'Technical Stack'))}</h2>{stack_html}")
     if core_strengths:
         if core_strengths_style == "bullets":
-            items_html = "".join(f"<li>{html.escape(s)}</li>" for s in core_strengths)
-            right_sections.append(f'<h2>{html.escape(core_strengths_heading)}</h2>\n      <ul class="strengths-list">{items_html}</ul>')
+            right_sections.append(f'<h2>{html.escape(data.get("core_strengths_heading", "Core Strengths"))}</h2><ul class="strengths-list">{"".join(f"<li>{html.escape(s)}</li>" for s in core_strengths)}</ul>')
         else:
-            strengths_html = " &middot; ".join(html.escape(s) for s in core_strengths)
-            right_sections.append(f'<h2>{html.escape(core_strengths_heading)}</h2>\n      <p class="strengths">{strengths_html}</p>')
-
+            right_sections.append(f'<h2>{html.escape(data.get("core_strengths_heading", "Core Strengths"))}</h2><p class="strengths">{" &middot; ".join(html.escape(s) for s in core_strengths)}</p>')
     if availability:
-        avail_parts = []
+        ap = []
         if availability.get("headline"):
-            avail_parts.append(f'<div class="avail-headline">{html.escape(availability["headline"])}</div>')
+            ap.append(f'<div class="avail-headline">{html.escape(availability["headline"])}</div>')
         if availability.get("detail"):
-            avail_parts.append(f'<div class="avail-detail">{html.escape(availability["detail"])}</div>')
-        right_sections.append(f"<h2>{html.escape(availability.get('heading', 'Availability'))}</h2>\n      " + "\n      ".join(avail_parts))
-
+            ap.append(f'<div class="avail-detail">{html.escape(availability["detail"])}</div>')
+        right_sections.append(f"<h2>{html.escape(availability.get('heading', 'Availability'))}</h2>" + "".join(ap))
     if certifications:
-        certs_html = "".join(
-            f'<div class="cert-item"><div class="cert-name">{html.escape(n)}</div>'
-            + (f'<div class="cert-meta">{html.escape(m)}</div>' if m else "")
-            + "</div>"
-            for n, m in certifications
-        )
-        right_sections.append(f"<h2>{html.escape(certifications_heading)}</h2>\n      {certs_html}")
-
+        ch = "".join(f'<div class="cert-item"><div class="cert-name">{html.escape(n)}</div>' + (f'<div class="cert-meta">{html.escape(m)}</div>' if m else "") + "</div>" for n, m in certifications)
+        right_sections.append(f"<h2>{html.escape(data.get('certifications_heading', 'Certifications'))}</h2>{ch}")
     if education:
-        right_sections.append(
-            f"""<h2>{html.escape(education_heading)}</h2>
-      <div class="edu-school">{html.escape(education['school'])}</div>
-      <div class="edu-program">{html.escape(education.get('program', ''))}</div>
-      <div class="edu-meta">{html.escape(education.get('meta', ''))}</div>"""
-        )
+        right_sections.append(f'<h2>{html.escape(data.get("education_heading", "Education"))}</h2><div class="edu-school">{html.escape(education["school"])}</div><div class="edu-program">{html.escape(education.get("program", ""))}</div><div class="edu-meta">{html.escape(education.get("meta", ""))}</div>')
 
     summary_html = f'<div class="summary">{html.escape(summary)}</div>' if summary else ""
     doc_html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<title>{html.escape(doc_title)}</title>
+<html lang="en"><head><meta charset="utf-8" /><title>{html.escape(doc_title)}</title>
 <style>
   @page {{ size: letter; margin: {page_margin}; }}
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-  body {{ font-family: Arial, "Helvetica Neue", Helvetica, sans-serif; color: #{C_DARK}; font-size: {body_fs}; line-height: {body_lh}; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+  body {{ font-family: {font_css}; color: #{c_dark}; font-size: {body_fs}; line-height: {body_lh}; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
   a {{ color: inherit; text-decoration: none; }}
-  header {{ border-bottom: 1.75pt solid #{C_TEAL}; padding-bottom: 6.5pt; margin-bottom: 8pt; }}
-  h1 {{ font-size: 21pt; font-weight: 700; color: #{C_TEXT}; line-height: 1.1; margin-bottom: 2.5pt; letter-spacing: -0.2pt; }}
-  .headline {{ font-size: 10.5pt; font-weight: 700; color: #{C_TEAL}; margin-bottom: 3.5pt; }}
-  .contact {{ font-size: 9.0pt; color: #{C_MUTED}; }}
-  .contact .sep {{ margin: 0 3.5pt; color: #{C_MUTED}; }}
-  .summary {{ border-left: 2pt solid #{C_TEAL}; padding-left: 8.5pt; margin-bottom: 10pt; font-size: 9.2pt; line-height: 1.42; color: #{C_DARK}; }}
-  .columns {{ display: flex; align-items: flex-start; gap: 0; }}
+  header {{ border-bottom: 1.75pt solid #{c_acc}; padding-bottom: 6.5pt; margin-bottom: 8pt; }}
+  h1 {{ font-size: 21pt; font-weight: 700; color: #{c_text}; line-height: 1.1; margin-bottom: 2.5pt; }}
+  .headline {{ font-size: 10.5pt; font-weight: 700; color: #{c_acc}; margin-bottom: 3.5pt; }}
+  .contact {{ font-size: 9pt; color: #{c_mut}; }} .sep {{ margin: 0 3.5pt; }}
+  .summary {{ border-left: 2pt solid #{c_acc}; padding-left: 8.5pt; margin-bottom: 10pt; font-size: 9.2pt; line-height: 1.42; }}
+  .columns {{ display: flex; align-items: flex-start; }}
   .col-left {{ width: 66.7%; padding-right: 12.5pt; border-right: 0.6pt solid #E2E8F0; }}
   .col-right {{ width: 33.3%; padding-left: 11.5pt; }}
-  h2 {{ font-size: 9.3pt; font-weight: 700; color: #{C_TEAL}; text-transform: uppercase; letter-spacing: 0.45pt; border-bottom: 0.75pt solid #{C_RULE}; padding-bottom: 2.5pt; margin-bottom: 6pt; }}
-  .col-right h2:not(:first-child) {{ margin-top: 10.5pt; }}
-  .projects-heading {{ margin-top: 9.5pt; }}
-  .role {{ margin-bottom: 8.5pt; }}
-  .role-header {{ display: flex; justify-content: space-between; align-items: baseline; gap: 6pt; }}
-  .role-title {{ font-size: 9.9pt; font-weight: 700; color: #{C_TEXT}; }}
-  .role-dates {{ font-size: 8.9pt; font-weight: 700; color: #{C_TEAL}; white-space: nowrap; }}
-  .role-company {{ font-size: 9.1pt; font-weight: 700; color: #{C_MUTED}; margin-bottom: 3.5pt; }}
-  ul {{ list-style-type: disc; padding-left: 12.5pt; margin: 0; }}
-  li {{ margin-bottom: 3.2pt; font-size: 9.1pt; line-height: 1.39; padding-left: 1pt; }}
-  li::marker {{ color: #{C_TEAL}; }}
-  .earlier-role {{ font-size: 8.95pt; line-height: 1.37; margin-top: 6.5pt; margin-bottom: 2pt; color: #{C_DARK}; }}
-  .earlier-role strong {{ color: #{C_TEXT}; }}
-  .earlier-company {{ font-weight: 700; color: #{C_MUTED}; }}
-  .earlier-meta {{ font-size: 8.55pt; color: #{C_MUTED}; }}
-  .projects-body {{ font-size: 9.0pt; line-height: 1.39; color: #{C_DARK}; margin-bottom: 3pt; }}
-  .projects-body a {{ color: #{C_TEAL}; font-weight: 700; }}
-  .stack-item {{ font-size: 8.95pt; line-height: 1.40; margin-bottom: 5.5pt; }}
-  .stack-item strong {{ color: #{C_TEXT}; }}
-  .strengths {{ font-size: 8.95pt; line-height: 1.44; color: #{C_DARK}; }}
-  .strengths-list {{ padding-left: 11.5pt; margin: 0; }}
-  .strengths-list li {{ font-size: 8.95pt; line-height: 1.38; margin-bottom: 3.0pt; color: #{C_DARK}; }}
-  .avail-headline {{ font-size: 8.95pt; font-weight: 700; color: #{C_TEXT}; margin-bottom: 2.5pt; }}
-  .avail-detail {{ font-size: 8.75pt; line-height: 1.36; color: #{C_DARK}; }}
-  .cert-item {{ margin-bottom: 5.5pt; }}
-  .cert-name {{ font-size: 8.95pt; font-weight: 700; color: #{C_TEXT}; line-height: 1.32; }}
-  .cert-meta {{ font-size: 8.35pt; color: #{C_MUTED}; line-height: 1.34; }}
-  .edu-school {{ font-size: 9.2pt; font-weight: 700; color: #{C_TEXT}; margin-bottom: 1.5pt; }}
-  .edu-program {{ font-size: 8.8pt; color: #{C_DARK}; margin-bottom: 1.5pt; }}
-  .edu-meta {{ font-size: 8.35pt; color: #{C_MUTED}; }}
-</style>
-</head>
-<body>
-  <header>
-    <h1>{html.escape(name)}</h1>
-    <div class="headline">{html.escape(headline)}</div>
-    <div class="contact">{contact_bar}</div>
-  </header>
+  h2 {{ font-size: 9.3pt; font-weight: 700; color: #{c_acc}; text-transform: uppercase; letter-spacing: 0.45pt; border-bottom: 0.75pt solid #{c_rule}; padding-bottom: 2.5pt; margin-bottom: 6pt; }}
+  .col-right h2:not(:first-child) {{ margin-top: 10.5pt; }} .projects-heading {{ margin-top: 9.5pt; }}
+  .role {{ margin-bottom: 8.5pt; }} .role-header {{ display: flex; justify-content: space-between; align-items: baseline; }}
+  .role-title {{ font-size: 9.9pt; font-weight: 700; color: #{c_text}; }} .role-dates {{ font-size: 8.9pt; font-weight: 700; color: #{c_acc}; white-space: nowrap; }}
+  .role-company {{ font-size: 9.1pt; font-weight: 700; color: #{c_mut}; margin-bottom: 3.5pt; }}
+  ul {{ list-style-type: disc; padding-left: 12.5pt; }} li {{ margin-bottom: 3.2pt; font-size: 9.1pt; line-height: 1.39; }} li::marker {{ color: #{c_acc}; }}
+  .earlier-role {{ font-size: 8.95pt; line-height: 1.37; margin-top: 6.5pt; }} .earlier-company {{ font-weight: 700; color: #{c_mut}; }} .earlier-meta {{ font-size: 8.55pt; color: #{c_mut}; }}
+  .projects-body {{ font-size: 9pt; line-height: 1.39; margin-bottom: 3pt; }} .projects-body a {{ color: #{c_acc}; font-weight: 700; }}
+  .stack-item {{ font-size: 8.95pt; line-height: 1.4; margin-bottom: 5.5pt; }} .strengths {{ font-size: 8.95pt; line-height: 1.44; }}
+  .cert-item {{ margin-bottom: 5.5pt; }} .cert-name {{ font-size: 8.95pt; font-weight: 700; color: #{c_text}; }} .cert-meta {{ font-size: 8.35pt; color: #{c_mut}; }}
+  .edu-school {{ font-size: 9.2pt; font-weight: 700; color: #{c_text}; }} .edu-program {{ font-size: 8.8pt; }} .edu-meta {{ font-size: 8.35pt; color: #{c_mut}; }}
+</style></head><body>
+  <header><h1>{html.escape(name)}</h1><div class="headline">{html.escape(headline)}</div><div class="contact">{contact_bar}</div></header>
   {summary_html}
-  <div class="columns">
-    <div class="col-left">
-      <h2>{html.escape(experience_heading)}</h2>
-      {''.join(exp_blocks)}
-      {earlier_html}
-      {projects_html}
-    </div>
-    <div class="col-right">
-      {''.join(right_sections)}
-    </div>
-  </div>
-</body>
-</html>
-"""
-    os.makedirs(SCRATCH_DIR, exist_ok=True)
+  <div class="columns"><div class="col-left"><h2>{html.escape(experience_heading)}</h2>{''.join(exp_blocks)}{earlier_html}{projects_html}</div><div class="col-right">{''.join(right_sections)}</div></div>
+</body></html>"""
+    os.makedirs(os.path.dirname(os.path.abspath(out_html)), exist_ok=True)
     with open(out_html, "w", encoding="utf-8") as f:
         f.write(doc_html)
     print(f"Wrote HTML (two-column{', compact' if compact else ''}):", out_html)
 
 
 # ---------------------------------------------------------------------------
-# Headless Chrome PDF Render & pypdf Verification
+# PDF Rendering & pypdf Verification
 # ---------------------------------------------------------------------------
 def get_pdf_stats(pdf_path):
-    """Return (page_count, extracted_char_count) using pypdf."""
+    """Return (page_count, extracted_char_count) using pypdf (with Python fallback discovery)."""
     try:
         from pypdf import PdfReader
 
@@ -1441,57 +1015,65 @@ def get_pdf_stats(pdf_path):
         text = "".join((p.extract_text() or "") for p in reader.pages)
         return len(reader.pages), len(text.strip())
     except ImportError:
-        if os.path.exists(PYPDF_FALLBACK_PYTHON) and sys.executable != PYPDF_FALLBACK_PYTHON:
-            res = subprocess.run(
-                [
-                    PYPDF_FALLBACK_PYTHON,
-                    "-c",
-                    (
-                        "import sys; from pypdf import PdfReader; r = PdfReader(sys.argv[1]); "
-                        "t = ''.join((p.extract_text() or '') for p in r.pages).strip(); "
-                        "print(f'{len(r.pages)} {len(t)}')"
-                    ),
-                    pdf_path,
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            p_str, c_str = res.stdout.strip().split()
-            return int(p_str), int(c_str)
-        raise RuntimeError("pypdf is required to verify 1-page PDF layout.")
+        candidates = [
+            os.environ.get("PYPDF_PYTHON"),
+            shutil.which("python3.14"),
+            shutil.which("python3.13"),
+            shutil.which("python3.12"),
+            shutil.which("python3.11"),
+            shutil.which("python3"),
+        ]
+        for py in candidates:
+            if py and os.path.isfile(py) and os.path.realpath(py) != os.path.realpath(sys.executable):
+                res = subprocess.run(
+                    [
+                        py,
+                        "-c",
+                        (
+                            "import sys; from pypdf import PdfReader; r = PdfReader(sys.argv[1]); "
+                            "t = ''.join((p.extract_text() or '') for p in r.pages).strip(); "
+                            "print(f'{len(r.pages)} {len(t)}')"
+                        ),
+                        pdf_path,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    p_str, c_str = res.stdout.strip().split()
+                    return int(p_str), int(c_str)
+        raise RuntimeError("pypdf is required to verify 1-page PDF layout. Install with: pip install pypdf")
 
 
-def render_pdf_chrome(out_html, out_pdf):
-    if not os.path.exists(CHROME_BIN):
-        raise FileNotFoundError(f"Google Chrome binary not found at: {CHROME_BIN}")
-
+def render_pdf_chrome(out_html, out_pdf, chrome_bin):
     os.makedirs(os.path.dirname(os.path.abspath(out_pdf)), exist_ok=True)
-    os.makedirs(CHROME_PROFILE_DIR, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="job_os_chrome_") as profile_dir:
+        cmd = [
+            chrome_bin,
+            "--headless",
+            "--disable-gpu",
+            "--no-pdf-header-footer",
+            f"--user-data-dir={profile_dir}",
+            f"--print-to-pdf={out_pdf}",
+            f"file://{os.path.abspath(out_html)}",
+        ]
+        subprocess.run(cmd, check=True)
 
-    cmd = [
-        CHROME_BIN,
-        "--headless",
-        "--disable-gpu",
-        "--no-pdf-header-footer",
-        f"--user-data-dir={CHROME_PROFILE_DIR}",
-        f"--print-to-pdf={out_pdf}",
-        f"file://{os.path.abspath(out_html)}",
-    ]
-    subprocess.run(cmd, check=True)
 
+def build_pdf(data, out_html, out_pdf, layout="single", colors=None, font=DEFAULT_FONT, chrome_bin=None):
+    chrome = chrome_bin or find_chrome_bin()
+    if not chrome:
+        raise FileNotFoundError("Chrome/Chromium binary not found. Pass --chrome-bin or set CHROME_BIN.")
 
-def build_pdf(data, out_html, out_pdf, layout="single"):
-    """Render HTML to PDF via Headless Chrome with 1-page compact auto-fit retry & pypdf check."""
     html_fn = build_html_single if layout == "single" else build_html_two_column
-    html_fn(data, out_html, compact=False)
-    render_pdf_chrome(out_html, out_pdf)
+    html_fn(data, out_html, compact=False, colors=colors, font=font)
+    render_pdf_chrome(out_html, out_pdf, chrome)
     pages, chars = get_pdf_stats(out_pdf)
 
     if pages > 1:
         print(f"PDF overflowed to {pages} pages at default density; retrying once with compact CSS...")
-        html_fn(data, out_html, compact=True)
-        render_pdf_chrome(out_html, out_pdf)
+        html_fn(data, out_html, compact=True, colors=colors, font=font)
+        render_pdf_chrome(out_html, out_pdf, chrome)
         pages, chars = get_pdf_stats(out_pdf)
 
     if pages != 1:
@@ -1502,8 +1084,7 @@ def build_pdf(data, out_html, out_pdf, layout="single"):
     print(f"Wrote PDF: {out_pdf} (verified {pages} page, {chars} chars via pypdf)")
 
 
-def resolve_out_prefix(raw_prefix):
-    """Resolve --out-prefix (relative paths anchor inside WORKSPACE) and strip extensions."""
+def resolve_out_prefix(raw_prefix, workspace_root):
     cleaned = raw_prefix
     for ext in (".docx", ".pdf"):
         if cleaned.lower().endswith(ext):
@@ -1511,53 +1092,53 @@ def resolve_out_prefix(raw_prefix):
             break
     if os.path.isabs(cleaned):
         return cleaned
-    return os.path.join(WORKSPACE, cleaned)
+    return os.path.join(workspace_root, cleaned)
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Build 1-page resume DOCX and PDF from JSON profile.")
-    parser.add_argument(
-        "--profile",
-        default=DEFAULT_PROFILE,
-        help=f"Path to master profile JSON (default: {DEFAULT_PROFILE})",
-    )
-    parser.add_argument(
-        "--override",
-        default=None,
-        help="Optional path to override JSON deep-merged onto the base profile",
-    )
-    parser.add_argument(
-        "--out-prefix",
-        default=DEFAULT_OUT_PREFIX,
-        help=f"Output path prefix without extension (default: {DEFAULT_OUT_PREFIX})",
-    )
-    parser.add_argument(
-        "--layout",
-        choices=["single", "two-column"],
-        default="single",
-        help="Resume layout mode (default: single)",
-    )
-    parser.add_argument(
-        "--allow-voice-warnings",
-        action="store_true",
-        help="Warn instead of failing non-zero when voice_profile.md rules are violated",
-    )
+    parser.add_argument("--config", default=None, help="Path to job_os.config.json")
+    parser.add_argument("--workspace", default=None, help="Workspace directory containing job_os.config.json")
+    parser.add_argument("--profile", required=True, help="Path to master profile JSON")
+    parser.add_argument("--override", default=None, help="Optional path to override JSON deep-merged onto base profile")
+    parser.add_argument("--out-prefix", required=True, help="Output path prefix without extension")
+    parser.add_argument("--layout", choices=["single", "two-column"], default=None, help="Resume layout mode")
+    parser.add_argument("--voice-rules", default=None, help="Optional path to voice_rules.json")
+    parser.add_argument("--chrome-bin", default=None, help="Optional override path to Chrome/Chromium binary")
+    parser.add_argument("--allow-voice-warnings", action="store_true", help="Warn instead of failing on voice violations")
     return parser.parse_args()
 
 
-if __name__ == "__main__":
+def main():
     args = parse_args()
-    data = load_resume_data(args.profile, args.override)
-    audit_voice(data, allow_warnings=args.allow_voice_warnings)
+    cfg, ws_root, cfg_path = discover_config(config_arg=args.config, workspace_arg=args.workspace)
+    rendering = cfg.get("rendering") or {}
+    paths_cfg = cfg.get("paths") or {}
 
-    prefix = resolve_out_prefix(args.out_prefix)
+    layout = args.layout or rendering.get("layout") or "single"
+    font = rendering.get("font") or DEFAULT_FONT
+    colors = dict(DEFAULT_COLORS)
+    colors["accent"] = normalize_hex(rendering.get("accent_color"), DEFAULT_COLORS["accent"])
+    chrome_override = args.chrome_bin or rendering.get("chrome_bin_override")
+    fallback_dir = paths_cfg.get("local_fallback_profiles_dir")
+
+    data = load_resume_data(args.profile, ws_root, override_path=args.override, fallback_dir=fallback_dir)
+    rules = voice_audit.load_rules(rules_path=args.voice_rules, config_path=cfg_path, workspace=ws_root)
+    voice_audit.audit_data(data, rules=rules, allow_warnings=args.allow_voice_warnings)
+
+    prefix = resolve_out_prefix(args.out_prefix, ws_root)
     out_docx = f"{prefix}.docx"
     out_pdf = f"{prefix}.pdf"
-    out_html = os.path.join(SCRATCH_DIR, f"{os.path.basename(prefix)}.html")
+    scratch_dir = os.path.join(tempfile.gettempdir(), "job_os_build_resume")
+    out_html = os.path.join(scratch_dir, f"{os.path.basename(prefix)}.html")
 
-    if args.layout == "single":
-        build_docx_single(data, out_docx)
+    if layout == "single":
+        build_docx_single(data, out_docx, colors=colors, font=font)
     else:
-        build_docx_two_column(data, out_docx)
+        build_docx_two_column(data, out_docx, colors=colors, font=font)
 
-    build_pdf(data, out_html, out_pdf, layout=args.layout)
+    build_pdf(data, out_html, out_pdf, layout=layout, colors=colors, font=font, chrome_bin=find_chrome_bin(chrome_override))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Job Search OS Workspace Config",
+  "type": "object",
+  "required": ["version", "candidate", "lanes", "paths", "cloud", "mailbox", "rendering"],
+  "properties": {
+    "version": { "type": "string", "default": "0.1.0" },
+    "workspace_root": { "type": "string", "description": "Absolute path to workspace root (optional; defaults to directory containing job_os.config.json)." },
+    "candidate": {
+      "type": "object",
+      "required": ["full_name", "file_prefix", "location"],
+      "properties": {
+        "full_name": { "type": "string" },
+        "file_prefix": { "type": "string", "description": "Filename-safe prefix, e.g. Alex_Rivera" },
+        "location": { "type": "string" },
+        "email": { "type": "string" },
+        "phone": { "type": "string" },
+        "target_metros": { "type": "array", "items": { "type": "string" } },
+        "work_modes": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["Remote", "Hybrid", "On-site"] }
+        }
+      }
+    },
+    "lanes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "label", "resume_track", "profile_path"],
+        "properties": {
+          "id": { "type": "string" },
+          "label": { "type": "string" },
+          "resume_track": { "type": "string" },
+          "profile_path": { "type": "string" },
+          "master_pdf_name": { "type": "string" },
+          "comp_floor_base": { "type": ["number", "null"] },
+          "comp_floor_ote": { "type": ["number", "null"] },
+          "keywords": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "exclusions": {
+      "type": "object",
+      "properties": {
+        "companies": { "type": "array", "items": { "type": "string" } },
+        "industries": { "type": "array", "items": { "type": "string" } },
+        "title_keywords": { "type": "array", "items": { "type": "string" } },
+        "comp_rules": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "paths": {
+      "type": "object",
+      "required": ["resumes_dir", "research_dir", "offers_dir", "voice_profile", "voice_rules"],
+      "properties": {
+        "resumes_dir": { "type": "string", "default": "01_Resumes" },
+        "research_dir": { "type": "string", "default": "02_Company_Research" },
+        "offers_dir": { "type": "string", "default": "03_Offers_Comp_Models" },
+        "voice_profile": { "type": "string", "default": "01_Resumes/voice_profile.md" },
+        "voice_rules": { "type": "string", "default": "01_Resumes/voice_rules.json" },
+        "workplace_profile": { "type": "string", "default": "01_Resumes/workplace_profile.md" },
+        "local_pipeline_xlsx": { "type": "string", "default": "00_Master_Job_Pipeline.xlsx" },
+        "local_fallback_profiles_dir": { "type": ["string", "null"] }
+      }
+    },
+    "cloud": {
+      "type": "object",
+      "required": ["storage", "pipeline"],
+      "properties": {
+        "storage": {
+          "type": "object",
+          "required": ["provider"],
+          "properties": {
+            "provider": { "type": "string", "enum": ["gdrive", "local_only"] },
+            "account_label": { "type": ["string", "null"] },
+            "root_folder_id": { "type": ["string", "null"] },
+            "folders": {
+              "type": "object",
+              "properties": {
+                "resumes": { "type": ["string", "null"] },
+                "company_research": { "type": ["string", "null"] },
+                "offers": { "type": ["string", "null"] }
+              }
+            }
+          }
+        },
+        "pipeline": {
+          "type": "object",
+          "required": ["mode"],
+          "properties": {
+            "mode": { "type": "string", "enum": ["dual_sync", "gsheets_only", "local_xlsx_only"] },
+            "gsheets_account_label": { "type": ["string", "null"] },
+            "spreadsheet_id": { "type": ["string", "null"] },
+            "local_xlsx_path": { "type": "string", "default": "00_Master_Job_Pipeline.xlsx" }
+          }
+        }
+      }
+    },
+    "mailbox": {
+      "type": "object",
+      "required": ["provider", "draft_mode"],
+      "properties": {
+        "provider": { "type": "string", "enum": ["gmail", "outlook", "imap_smtp", "draft_files_only"] },
+        "account_label": { "type": ["string", "null"] },
+        "sender_email": { "type": ["string", "null"] },
+        "draft_mode": { "type": "string", "enum": ["draft_only"], "default": "draft_only" },
+        "imap_smtp": {
+          "type": "object",
+          "description": "Non-secret connection settings only. Never store plaintext passwords.",
+          "properties": {
+            "imap_host": { "type": "string" },
+            "imap_port": { "type": "integer", "default": 993 },
+            "smtp_host": { "type": "string" },
+            "smtp_port": { "type": "integer", "default": 587 },
+            "username": { "type": "string" },
+            "password_env_var": { "type": "string" }
+          }
+        }
+      }
+    },
+    "rendering": {
+      "type": "object",
+      "properties": {
+        "layout": { "type": "string", "enum": ["single", "two-column"], "default": "single" },
+        "accent_color": { "type": "string", "default": "#0F4C5C" },
+        "font": { "type": "string", "default": "Arial" },
+        "chrome_bin_override": { "type": ["string", "null"] }
+      }
+    },
+    "cadence": {
+      "type": "object",
+      "properties": {
+        "daily_sniper_target": { "type": "integer", "default": 5 },
+        "daily_blast_target": { "type": "integer", "default": 3 },
+        "followup_cadence_days": {
+          "type": "array",
+          "items": { "type": "integer" },
+          "default": [5, 10, 14]
+        }
+      }
+    }
+  }
+}

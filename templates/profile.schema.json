@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Job Search OS Master Resume Profile",
+  "type": "object",
+  "required": ["name", "headline", "contact_items", "experience"],
+  "properties": {
+    "name": { "type": "string" },
+    "headline": { "type": "string" },
+    "document_title": { "type": "string" },
+    "contact_items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["label"],
+        "properties": {
+          "label": { "type": "string" },
+          "url": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "summary": { "type": "string" },
+    "experience_heading": { "type": "string", "default": "Professional Experience" },
+    "experience": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "company", "dates", "bullets"],
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "company": { "type": "string" },
+          "dates": { "type": "string" },
+          "bullets": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "earlier_roles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "role": { "type": "string" },
+          "company": { "type": "string" },
+          "meta": { "type": "string" },
+          "summary": { "type": "string" }
+        }
+      }
+    },
+    "projects": {
+      "type": "object",
+      "properties": {
+        "heading": { "type": "string" },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "title": { "type": "string" },
+              "tech": { "type": "string" },
+              "description": { "type": "string" },
+              "link_text": { "type": ["string", "null"] },
+              "link_url": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "skills_heading": { "type": "string", "default": "Skills" },
+    "skills": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["label", "values"],
+        "properties": {
+          "id": { "type": "string" },
+          "label": { "type": "string" },
+          "values": { "type": "string" }
+        }
+      }
+    },
+    "certifications_heading": { "type": "string", "default": "Certifications" },
+    "certifications": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "type": "string" },
+          {
+            "type": "object",
+            "properties": {
+              "name": { "type": "string" },
+              "meta": { "type": "string" }
+            }
+          }
+        ]
+      }
+    },
+    "education_heading": { "type": "string", "default": "Education" },
+    "education": {
+      "type": "object",
+      "properties": {
+        "school": { "type": "string" },
+        "program": { "type": "string" },
+        "meta": { "type": "string" }
+      }
+    }
+  }
+}
